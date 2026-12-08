@@ -70,11 +70,11 @@ export class ActivitiesController {
     return this.activitiesService.findAssigned({ id: actor.userId, role: actor.role }, query);
   }
 
-  @Get('informed')
+  @Get('watching')
   @Permissions(Permission.ACTIVITY_VIEW)
-  @ApiOperation({ summary: 'Activities you are kept informed about — view only' })
-  findInformed(@CurrentUser() actor: any, @Query() query: QueryActivitiesDto) {
-    return this.activitiesService.findInformed({ id: actor.userId, role: actor.role }, query);
+  @ApiOperation({ summary: 'Activities you watch — view only' })
+  findWatching(@CurrentUser() actor: any, @Query() query: QueryActivitiesDto) {
+    return this.activitiesService.findWatching({ id: actor.userId, role: actor.role }, query);
   }
 
   @Get('escalations')

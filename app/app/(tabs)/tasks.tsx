@@ -206,6 +206,14 @@ export default function TasksScreen() {
   );
   const [editModalTask, setEditModalTask] = useState<Task | null>(null);
   const [postponeModalTask, setPostponeModalTask] = useState<Task | null>(null);
+  // A task opened from Notifications returns to the list (same scroll spot) once its
+  // details — and any edit/postpone opened from them — are closed.
+  const returnToNotificationsRef = useRef(false);
+  useEffect(() => {
+    if (!returnToNotificationsRef.current || detailTask || editModalTask || postponeModalTask) return;
+    returnToNotificationsRef.current = false;
+    setNotificationsModal(true);
+  }, [detailTask, editModalTask, postponeModalTask]);
   const [toast, setToast] = useState<{ visible: boolean; taskId: string | null; action: "completed" | "restored" }>({ visible: false, taskId: null, action: "completed" });
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1569,7 +1577,11 @@ export default function TasksScreen() {
       <NotificationsModal
         visible={notificationsModal}
         onClose={() => setNotificationsModal(false)}
-        onSelectTask={(task) => setDetailTask(task)}
+        onSelectTask={(task) => {
+          returnToNotificationsRef.current = true;
+          setNotificationsModal(false);
+          setDetailTask(task);
+        }}
       />
       {clockModal && (
         <Modal

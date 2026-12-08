@@ -21,17 +21,16 @@ export class NotificationsController {
     return this.notificationsService.getAll(userId, limit ? parseInt(limit) : 20, scope);
   }
 
-  // Static path, declared ahead of ':id/read'.
-  @Patch('mark-all-read')
-  @ApiOperation({ summary: 'Mark all of the current user notifications as read' })
-  async markAllRead(@CurrentUser('id') userId: string) {
-    return this.notificationsService.markAllRead(userId);
-  }
-
   @Patch(':id/read')
   @ApiOperation({ summary: 'Mark a single notification as read by ID' })
   async markRead(@Param('id') id: string, @CurrentUser('id') userId: string) {
     return this.notificationsService.markRead(id, userId);
+  }
+
+  @Patch('mark-all-read')
+  @ApiOperation({ summary: 'Mark all of the current user notifications as read' })
+  async markAllRead(@CurrentUser('id') userId: string) {
+    return this.notificationsService.markAllRead(userId);
   }
 
   @Put('push-token')

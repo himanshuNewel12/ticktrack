@@ -1,5 +1,5 @@
 import { Controller, Get, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
+import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard, PermissionsGuard } from '../auth/guards/rbac.guard';
 import { UsersService } from './users.service';
@@ -11,9 +11,9 @@ import { UsersService } from './users.service';
 export class UsersController {
   constructor(private usersService: UsersService) {}
 
-  // Active users assignable to activities (workforce roles). Open to any authenticated user.
+  // Active users assignable to tasks (workforce roles: PM/TL/USER/HR).
+  // Open to any authenticated user so PM/TL can pick a task assignee.
   @Get('assignable')
-  @ApiOperation({ summary: 'Active users that can be assigned to an activity' })
   findAssignable() {
     return this.usersService.findAssignableUsers();
   }

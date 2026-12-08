@@ -43,6 +43,16 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
   const scrollRef = useRef<ScrollView>(null);
   const cardY = useRef<Record<string, number>>({});
   const pendingScrollId = useRef<string | null>(null);
+  // Scroll offset to restore when the list reopens after visiting a task's details.
+  const scrollY = useRef(0);
+  const resumeOffset = useRef<number | null>(null);
+
+  const applyResumeOffset = () => {
+    const y = resumeOffset.current;
+    if (y === null) return;
+    resumeOffset.current = null;
+    requestAnimationFrame(() => scrollRef.current?.scrollTo({ y, animated: false }));
+  };
 
   useEffect(() => {
     lastOpenedIdRef.current = null;
@@ -67,6 +77,11 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
       pendingScrollId.current = null;
       return;
     }
+    // Back from a task's details: return to exactly where the user was.
+    if (resumeOffset.current !== null) {
+      pendingScrollId.current = null;
+      return;
+    }
     const idx = notifications.findIndex((n) => n.id === lastOpenedIdRef.current);
     // Only once per open; later list refreshes must not yank the scroll position.
     pendingScrollId.current = idx < 0 ? null : (notifications[idx + 1] ?? notifications[idx]).id;
@@ -88,7 +103,9 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
     }
   };
 
+  /** Closed by the user (X, backdrop, back button). */
   const close = () => {
+    resumeOffset.current = null;
     setShowLatest(false);
     onClose();
   };
@@ -103,7 +120,9 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
     if (entityId && onSelectTask) {
       const matched = tasks.find((t) => t.id === entityId);
       if (matched) {
-        close();
+        // Hide (not close) — the parent reopens the list when the task details close.
+        resumeOffset.current = scrollY.current;
+        setShowLatest(false);
         onSelectTask(matched);
       }
     }
@@ -262,9 +281,13 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
             ref={scrollRef}
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.listContent}
-            onContentSizeChange={scrollToPending}
+            onContentSizeChange={() => {
+              applyResumeOffset();
+              scrollToPending();
+            }}
             scrollEventThrottle={100}
             onScroll={(e) => {
+              scrollY.current = e.nativeEvent.contentOffset.y;
               const away = e.nativeEvent.contentOffset.y > SHOW_LATEST_AFTER;
               if (away !== showLatest) setShowLatest(away);
             }}

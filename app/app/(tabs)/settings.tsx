@@ -260,6 +260,7 @@ export default function SettingsScreen() {
 
         {/* Tools card */}
         <View style={styles.card}>
+          <SettingRow testID="row-timesheet" icon="time-outline" iconBg={colors.brandPrimary} label="Fill today's timesheet" onPress={() => router.push("/timesheet")} styles={styles} colors={colors} />
           <SettingRow testID="row-focus" icon="timer" iconBg={colors.info} label="Focus timer" onPress={() => router.push("/(tabs)/focus")} styles={styles} colors={colors} last />
         </View>
 

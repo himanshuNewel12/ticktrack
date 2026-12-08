@@ -46,13 +46,13 @@ export class CreateActivityDto {
   @IsUUID('4', { each: true })
   assigneeIds?: string[];
 
-  @ApiPropertyOptional({ description: 'Informer user ids — told when the activity is completed or cancelled', type: [String] })
+  @ApiPropertyOptional({ description: 'Watcher user ids — told when the activity is completed or cancelled', type: [String] })
   @IsOptional()
   @IsArray()
   @ArrayUnique()
   @ArrayMaxSize(50)
   @IsUUID('4', { each: true })
-  informerIds?: string[];
+  watcherIds?: string[];
 
   @ApiPropertyOptional({ description: 'Escalator user ids — people who may escalate the activity', type: [String] })
   @IsOptional()

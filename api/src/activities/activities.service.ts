@@ -272,7 +272,7 @@ export class ActivitiesService {
         ...activity.assignees.map(a => a.user).filter(u => u.id !== actorId && u.id !== creatorUserId && u.id !== assignedByUserId),
       ];
     }
-    // Informers only hear about the outcome, not every postpone or remark.
+    // Watchers only hear about the outcome, not every postpone or remark.
     if (options.type === NotificationType.ACTIVITY_COMPLETED || options.type === NotificationType.ACTIVITY_CANCELLED) {
       allCandidates.push(...(activity.watchers ?? []).map(w => w.user).filter(u => u.id !== actorId));
     }
@@ -452,7 +452,7 @@ export class ActivitiesService {
         email: a.user.email,
         avatarUrl: a.user.avatarUrl,
       })),
-      informers: (activity.watchers ?? []).map((w: any) => ({ userId: w.user.id, name: this.displayName(w.user), email: w.user.email, avatarUrl: w.user.avatarUrl })),
+      watchers: (activity.watchers ?? []).map((w: any) => ({ userId: w.user.id, name: this.displayName(w.user), email: w.user.email, avatarUrl: w.user.avatarUrl })),
       escalators: (activity.escalators ?? []).map((e: any) => ({ userId: e.user.id, name: this.displayName(e.user), email: e.user.email, avatarUrl: e.user.avatarUrl })),
       createdByName: this.displayName(activity.createdBy),
       assignedByName: activity.assignedBy ? this.displayName(activity.assignedBy) : null,
@@ -465,7 +465,7 @@ export class ActivitiesService {
               activity.assignees.some((a: any) => (a.user?.id || a.userId) === actorId),
             isCreator: activity.createdById === actorId || activity.assignedById === actorId,
             isAssignee: activity.assignees.some((a: any) => (a.user?.id || a.userId) === actorId),
-            isInformer: (activity.watchers ?? []).some((w: any) => (w.user?.id || w.userId) === actorId),
+            isWatcher: (activity.watchers ?? []).some((w: any) => (w.user?.id || w.userId) === actorId),
             isEscalator: (activity.escalators ?? []).some((e: any) => (e.user?.id || e.userId) === actorId),
           }
         : {}),
@@ -486,10 +486,10 @@ export class ActivitiesService {
     const picked = Array.from(new Set(dto.assigneeIds ?? []));
     const requested = picked.length > 0 ? picked : [actor.id];
 
-    const informerIds = Array.from(new Set(dto.informerIds ?? []));
+    const watcherIds = Array.from(new Set(dto.watcherIds ?? []));
     const escalatorIds = Array.from(new Set(dto.escalatorIds ?? []));
 
-    await this.assertAssigneesValid(Array.from(new Set([...requested, ...informerIds, ...escalatorIds])));
+    await this.assertAssigneesValid(Array.from(new Set([...requested, ...watcherIds, ...escalatorIds])));
     if (dto.descriptionAudioFile) this.voice.assertExists(dto.descriptionAudioFile);
 
     const created = await this.prisma.activity.create({
@@ -504,7 +504,7 @@ export class ActivitiesService {
         endAt,
         allDay,
         assignees: { create: requested.map(userId => ({ userId })) },
-        watchers: { create: informerIds.map(userId => ({ userId })) },
+        watchers: { create: watcherIds.map(userId => ({ userId })) },
         escalators: { create: escalatorIds.map(userId => ({ userId })) },
         actions: {
           create: {
@@ -556,11 +556,11 @@ export class ActivitiesService {
       };
     }
 
-    let informerUpdate: object | undefined;
-    if (dto.informerIds !== undefined) {
-      const ids = Array.from(new Set(dto.informerIds));
+    let watcherUpdate: object | undefined;
+    if (dto.watcherIds !== undefined) {
+      const ids = Array.from(new Set(dto.watcherIds));
       await this.assertAssigneesValid(ids);
-      informerUpdate = { deleteMany: {}, create: ids.map((userId) => ({ userId })) };
+      watcherUpdate = { deleteMany: {}, create: ids.map((userId) => ({ userId })) };
     }
     let escalatorUpdate: object | undefined;
     if (dto.escalatorIds !== undefined) {
@@ -591,7 +591,7 @@ export class ActivitiesService {
         allDay,
         ...(datesChanged ? { postponeCount: { increment: 1 } } : {}),
         ...(assigneeUpdate ? { assignees: assigneeUpdate } : {}),
-        ...(informerUpdate ? { watchers: informerUpdate } : {}),
+        ...(watcherUpdate ? { watchers: watcherUpdate } : {}),
         ...(escalatorUpdate ? { escalators: escalatorUpdate } : {}),
         ...(datesChanged ? {
           actions: {
@@ -605,7 +605,7 @@ export class ActivitiesService {
               remarks: 'Schedule updated',
             },
           },
-        } : (dto.name !== undefined || dto.description !== undefined || audioChanged || assigneeUpdate || informerUpdate || escalatorUpdate) ? {
+        } : (dto.name !== undefined || dto.description !== undefined || audioChanged || assigneeUpdate || watcherUpdate || escalatorUpdate) ? {
           actions: {
             create: {
               actorId: actor.id,
@@ -699,8 +699,8 @@ export class ActivitiesService {
     return this.format(updated, actor.id);
   }
 
-  /** Tasks the actor is kept informed about (stored as ActivityWatcher rows). */
-  async findInformed(actor: Actor, query: QueryActivitiesDto) {
+  /** Tasks the actor follows as a watcher. */
+  async findWatching(actor: Actor, query: QueryActivitiesDto) {
     return this.paginate({ watchers: { some: { userId: actor.id } } }, query, actor.id);
   }
 

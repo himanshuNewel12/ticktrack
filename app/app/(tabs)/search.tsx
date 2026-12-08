@@ -4,9 +4,12 @@ import { addDays, format, isBefore, isSameDay, startOfDay } from "date-fns";
 import { router } from "expo-router";
 import { useCallback, useMemo, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
   ColorValue,
+  FlatList,
   Pressable,
+  type ViewToken,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,6 +27,7 @@ import {
   FilterConditionsModal,
   type DateFilter,
   type FilterConditions,
+  type FilterPerson,
   type FilterTab,
   type PriorityFilter,
   type TypeFilter,
@@ -46,13 +50,44 @@ const DATE_LABELS: Record<DateFilter, string> = {
   next7: "Next 7 Days",
   overdue: "Overdue",
   nodate: "No Date",
+  custom: "Date range",
 };
+
+/** Search results are shown this many at a time. */
+const PAGE_SIZE = 20;
+/** Load the next page once the user can see a row this close to the end of what's shown. */
+const LOAD_AHEAD = 5;
+const VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 50 };
+
+function ResultSeparator() {
+  return <View style={{ height: 10 }} />;
+}
+
+/** Every user id a task is assigned to, across the different shapes the API returns. */
+function taskAssigneeIds(t: Task): string[] {
+  const ids = new Set<string>();
+  if (t.assigneeId) ids.add(t.assigneeId);
+  if (t.assignee_id) ids.add(t.assignee_id);
+  if (t.assignee?.id) ids.add(t.assignee.id);
+  (t.assigneeIds ?? []).forEach((id) => id && ids.add(String(id)));
+  (t.assignees ?? []).forEach((a) => a?.id && ids.add(a.id));
+  return [...ids];
+}
+
+function dateChipLabel(c: FilterConditions): string {
+  if (c.date !== "custom") return DATE_LABELS[c.date];
+  if (!c.dateFrom) return DATE_LABELS.custom;
+  const from = parseTaskDate(c.dateFrom);
+  const to = c.dateTo ? parseTaskDate(c.dateTo) : null;
+  if (!from) return DATE_LABELS.custom;
+  return to && !isSameDay(from, to) ? `${format(from, "d MMM")} – ${format(to, "d MMM")}` : format(from, "d MMM");
+}
 
 export default function SearchScreen() {
   const styles = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const { user, tasks: allTasks, lists, toggleTask, deleteTask, editTask, refresh } = useApp();
+  const { user, tasks: allTasks, lists, assignableUsers, toggleTask, deleteTask, editTask, refresh } = useApp();
   const canSeeOtherTasks = user?.role === "ADMIN" || user?.role === "TL" || user?.role === "PM";
   const tasks = useMemo(() => {
     if (canSeeOtherTasks || !user?.id) return allTasks;
@@ -74,6 +109,9 @@ export default function SearchScreen() {
     priority: "all",
     listId: "all",
     date: "all",
+    dateFrom: null,
+    dateTo: null,
+    assigneeIds: [],
   });
 
   const [filterModalVisible, setFilterModalVisible] = useState(false);
@@ -98,6 +136,30 @@ export default function SearchScreen() {
     lists.forEach((l) => map.set(l.id, l));
     return map;
   }, [lists]);
+
+  // People for the Assignee filter: everyone assigned on a visible task, plus assignable users.
+  const meId = user?.id;
+  const people = useMemo<FilterPerson[]>(() => {
+    const map = new Map<string, FilterPerson>();
+    tasks.forEach((t) => {
+      (t.assignees ?? []).forEach((a) => a?.id && a.name && map.set(a.id, { id: a.id, name: a.name, email: a.email }));
+      if (t.assignee?.id && !map.has(t.assignee.id)) {
+        const name = `${t.assignee.firstName ?? ""} ${t.assignee.lastName ?? ""}`.trim() || t.assignee.email || "";
+        if (name) map.set(t.assignee.id, { id: t.assignee.id, name, email: t.assignee.email ?? undefined });
+      }
+    });
+    assignableUsers.forEach((u) => {
+      if (map.has(u.id)) return;
+      const name = `${u.firstName ?? ""} ${u.lastName ?? ""}`.trim() || u.email;
+      map.set(u.id, { id: u.id, name, email: u.email });
+    });
+    const list = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+    // Put "me" at the top.
+    const meIdx = meId ? list.findIndex((p) => p.id === meId) : -1;
+    if (meIdx > 0) list.unshift(...list.splice(meIdx, 1));
+    return list.map((p) => (p.id === meId ? { ...p, name: `${p.name} (me)` } : p));
+  }, [tasks, assignableUsers, meId]);
+  const personName = useMemo(() => new Map(people.map((p) => [p.id, p.name])), [people]);
 
   // Helper to extract all searchable text from a task
   const getTaskSearchableText = useCallback(
@@ -207,24 +269,34 @@ export default function SearchScreen() {
           if (!task.due_date) return false;
           const parsed = parseTaskDate(task.due_date);
           if (!parsed) return false;
+          // Compare calendar days, not timestamps: a due time later in the day must still count.
+          const day = startOfDay(parsed).getTime();
           const today = startOfDay(new Date());
 
           if (conditions.date === "today") {
-            if (!isSameDay(parsed, today)) return false;
+            if (day !== today.getTime()) return false;
           } else if (conditions.date === "tomorrow") {
-            if (!isSameDay(parsed, addDays(today, 1))) return false;
+            if (day !== addDays(today, 1).getTime()) return false;
           } else if (conditions.date === "next7") {
-            const next7End = addDays(today, 7);
-            if (isBefore(parsed, today) || parsed > next7End) return false;
+            if (day < today.getTime() || day > addDays(today, 7).getTime()) return false;
           } else if (conditions.date === "overdue") {
-            if (!isBefore(parsed, today) || task.completed) return false;
+            if (day >= today.getTime() || task.completed) return false;
+          } else if (conditions.date === "custom" && conditions.dateFrom) {
+            const from = parseTaskDate(conditions.dateFrom);
+            const to = parseTaskDate(conditions.dateTo ?? conditions.dateFrom);
+            if (from && day < startOfDay(from).getTime()) return false;
+            if (to && day > startOfDay(to).getTime()) return false;
           }
         }
       }
 
+      // 4. Assignee Filter
+      const wanted = conditions.assigneeIds ?? [];
+      if (wanted.length > 0 && !taskAssigneeIds(task).some((id) => wanted.includes(id))) return false;
+
       return true;
     });
-  }, [tasks, trimmed, conditions]);
+  }, [tasks, trimmed, conditions, getTaskSearchableText]);
 
   const handleToggle = (task: Task, remarks?: string) => {
     if (!task.completed) {
@@ -238,9 +310,36 @@ export default function SearchScreen() {
     setTimeout(() => setSavedFilterToast(false), 2500);
   };
 
+  const selectedAssignees = conditions.assigneeIds ?? [];
   const isFilterActive =
     conditions.priority !== "all" ||
-    conditions.date !== "all";
+    conditions.date !== "all" ||
+    selectedAssignees.length > 0;
+  // Nothing is listed until the user types or picks a filter.
+  const hasSearched = trimmed.length > 0 || isFilterActive;
+  const assigneeChipLabel =
+    selectedAssignees.length === 1
+      ? personName.get(selectedAssignees[0]) ?? "1 person"
+      : `${selectedAssignees.length} people`;
+
+  // Results render in pages: the first 20, then 20 more each time the user scrolls
+  // to within 5 rows of the end of what's shown (row 15 of 20, row 35 of 40, ...).
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  // Start again from the first page whenever the search or filters change.
+  const resultsKey = `${trimmed}|${JSON.stringify(conditions)}`;
+  const [pagedKey, setPagedKey] = useState(resultsKey);
+  if (pagedKey !== resultsKey) {
+    setPagedKey(resultsKey);
+    setVisibleCount(PAGE_SIZE);
+  }
+  const pagedTasks = useMemo(() => filteredTasks.slice(0, visibleCount), [filteredTasks, visibleCount]);
+  const hasMore = visibleCount < filteredTasks.length;
+  // FlatList needs a stable callback; the functional update keeps it free of stale state.
+  const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ViewToken[] }) => {
+    const lastSeen = viewableItems.reduce((max, v) => Math.max(max, v.index ?? 0), -1);
+    if (lastSeen < 0) return;
+    setVisibleCount((count) => (lastSeen >= count - LOAD_AHEAD ? count + PAGE_SIZE : count));
+  }, []);
 
   return (
     <View style={styles.screen}>
@@ -295,12 +394,12 @@ export default function SearchScreen() {
                 style={styles.chipBody}
               >
                 <Text style={[styles.chipText, styles.chipTextActive]}>
-                  {DATE_LABELS[conditions.date]}
+                  {dateChipLabel(conditions)}
                 </Text>
               </Pressable>
               <Pressable
                 testID="filter-chip-date-clear"
-                onPress={() => setConditions((prev) => ({ ...prev, date: "all" }))}
+                onPress={() => setConditions((prev) => ({ ...prev, date: "all", dateFrom: null, dateTo: null }))}
                 style={styles.chipCloseBtn}
                 hitSlop={6}
               >
@@ -314,6 +413,38 @@ export default function SearchScreen() {
               style={styles.chip}
             >
               <Text style={styles.chipText}>Date</Text>
+              <Ionicons name="chevron-down" size={14} color={colors.muted} />
+            </Pressable>
+          )}
+
+          {/* Assignee Chip */}
+          {selectedAssignees.length > 0 ? (
+            <View style={[styles.chip, styles.chipActive]}>
+              <Pressable
+                testID="filter-chip-assignee-active"
+                onPress={() => openFilterTab("Assignee")}
+                style={styles.chipBody}
+              >
+                <Text style={[styles.chipText, styles.chipTextActive]} numberOfLines={1}>
+                  {assigneeChipLabel}
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="filter-chip-assignee-clear"
+                onPress={() => setConditions((prev) => ({ ...prev, assigneeIds: [] }))}
+                style={styles.chipCloseBtn}
+                hitSlop={6}
+              >
+                <Ionicons name="close" size={14} color={colors.brandPrimary} />
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              testID="filter-chip-assignee"
+              onPress={() => openFilterTab("Assignee")}
+              style={styles.chip}
+            >
+              <Text style={styles.chipText}>Assignee</Text>
               <Ionicons name="chevron-down" size={14} color={colors.muted} />
             </Pressable>
           )}
@@ -355,7 +486,9 @@ export default function SearchScreen() {
       {/* Results Header (Count & Save as filter) */}
       <View style={styles.resultsBar}>
         <Text style={styles.resultsCount}>
-          {filteredTasks.length} {filteredTasks.length === 1 ? "result" : "results"} found
+          {hasSearched
+            ? `${filteredTasks.length} ${filteredTasks.length === 1 ? "result" : "results"} found`
+            : ""}
         </Text>
         {isFilterActive && (
           <Pressable
@@ -370,33 +503,56 @@ export default function SearchScreen() {
       </View>
 
       {/* Main Results / Empty Area */}
-      <ScrollView
-        contentContainerStyle={styles.body}
-        showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-      >
-        {tasks.length === 0 ? (
-          <EmptyState styles={styles} colors={colors} />
-        ) : filteredTasks.length === 0 ? (
-          <NoResults query={query} styles={styles} colors={colors} />
-        ) : (
-          <View style={styles.resultsCard}>
-            {filteredTasks.map((task, index) => (
-              <TaskSearchResultRow
-                key={task.id}
-                task={task}
-                isLast={index === filteredTasks.length - 1}
-                query={trimmed}
-                list={task.list_id ? listMap.get(task.list_id) : undefined}
-                onPress={() => setSelectedTask(task)}
-                onToggle={() => handleToggle(task)}
-                styles={styles}
-                colors={colors}
-              />
-            ))}
-          </View>
-        )}
-      </ScrollView>
+      {tasks.length === 0 || !hasSearched || filteredTasks.length === 0 ? (
+        <ScrollView
+          contentContainerStyle={styles.body}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        >
+          {tasks.length === 0 || !hasSearched ? (
+            <EmptyState styles={styles} colors={colors} />
+          ) : (
+            <NoResults query={query} styles={styles} colors={colors} />
+          )}
+        </ScrollView>
+      ) : (
+        <FlatList
+          testID="search-results-list"
+          data={pagedTasks}
+          keyExtractor={(task) => task.id}
+          contentContainerStyle={styles.body}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          ItemSeparatorComponent={ResultSeparator}
+          onViewableItemsChanged={onViewableItemsChanged}
+          viewabilityConfig={VIEWABILITY_CONFIG}
+          initialNumToRender={PAGE_SIZE}
+          renderItem={({ item: task, index }) => (
+            <TaskSearchResultRow
+              task={task}
+              isLast={index === pagedTasks.length - 1}
+              query={trimmed}
+              list={task.list_id ? listMap.get(task.list_id) : undefined}
+              onPress={() => setSelectedTask(task)}
+              onToggle={() => handleToggle(task)}
+              styles={styles}
+              colors={colors}
+            />
+          )}
+          ListFooterComponent={
+            <View style={styles.listFooter}>
+              {hasMore ? <ActivityIndicator size="small" color={colors.brandPrimary} /> : null}
+              <Text style={styles.listFooterText}>
+                {hasMore
+                  ? `Showing ${pagedTasks.length} of ${filteredTasks.length}`
+                  : filteredTasks.length > PAGE_SIZE
+                  ? `All ${filteredTasks.length} results shown`
+                  : ""}
+              </Text>
+            </View>
+          }
+        />
+      )}
 
       {/* Saved Filter Toast */}
       {savedFilterToast ? (
@@ -412,6 +568,7 @@ export default function SearchScreen() {
         initialTab={filterModalTab}
         conditions={conditions}
         lists={lists}
+        people={people}
         onClose={() => setFilterModalVisible(false)}
         onApply={(newConditions) => setConditions(newConditions)}
       />
@@ -854,6 +1011,15 @@ const useStyles = makeStyles((colors) => ({
   },
   resultsCard: {
     gap: 10,
+  },
+  listFooter: {
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 16,
+  },
+  listFooterText: {
+    color: colors.muted,
+    fontSize: 12,
   },
   taskRow: {
     flexDirection: "row",

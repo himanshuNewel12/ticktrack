@@ -1,3 +1,6 @@
+// COPY of backend/prisma/schema.prisma - the backend owns all migrations.
+// Do NOT run `prisma migrate` from application-api. After a backend migration run `npm run prisma:sync`.
+
 generator client {
   provider = "prisma-client-js"
 }

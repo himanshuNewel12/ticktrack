@@ -44,13 +44,13 @@ export class UpdateActivityDto {
   @IsUUID('4', { each: true })
   assigneeIds?: string[];
 
-  @ApiPropertyOptional({ description: 'Informer user ids (replaces the full set)', type: [String] })
+  @ApiPropertyOptional({ description: 'Watcher user ids (replaces the full set)', type: [String] })
   @IsOptional()
   @IsArray()
   @ArrayUnique()
   @ArrayMaxSize(50)
   @IsUUID('4', { each: true })
-  informerIds?: string[];
+  watcherIds?: string[];
 
   @ApiPropertyOptional({ description: 'Escalator user ids (replaces the full set)', type: [String] })
   @IsOptional()

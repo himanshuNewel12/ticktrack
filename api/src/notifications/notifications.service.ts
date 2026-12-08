@@ -86,6 +86,27 @@ export class NotificationsService {
     }
   }
 
+  async sendToRole(
+    roleName: string,
+    type: NotificationType,
+    title: string,
+    body: string,
+    metadata?: any,
+  ) {
+    const users = await this.prisma.user.findMany({
+      where: {
+        role: { name: roleName },
+        isActive: true,
+      },
+    });
+
+    const results = await Promise.all(
+      users.map(u => this.send(u.id, type, title, body, metadata)),
+    );
+
+    return results;
+  }
+
   async markRead(notificationId: string, userId: string) {
     return this.prisma.notification.update({
       where: { id: notificationId, userId },
@@ -97,6 +118,44 @@ export class NotificationsService {
     return this.prisma.notification.updateMany({
       where: { userId, isRead: false },
       data: { isRead: true },
+    });
+  }
+
+  async getUnread(userId: string, limit: number = 20, scope?: string) {
+    const where: any = { userId, isRead: false };
+    if (scope === 'mobile' || scope === 'app') {
+      where.type = {
+        in: [
+          NotificationType.ACTIVITY_ASSIGNED,
+          NotificationType.ACTIVITY_POSTPONED,
+          NotificationType.ACTIVITY_COMPLETED,
+          NotificationType.ACTIVITY_CANCELLED,
+          NotificationType.ACTIVITY_SERIES_ASSIGNED,
+          NotificationType.ACTIVITY_SERIES_CANCELLED,
+          NotificationType.ACTIVITY_REMARK_ADDED,
+          NotificationType.TASK_ASSIGNED,
+        ],
+      };
+    }
+
+    return this.prisma.notification.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+    });
+  }
+
+  async getPreferences(userId: string) {
+    return this.prisma.notificationPreference.findMany({
+      where: { userId },
+    });
+  }
+
+  async updatePreference(userId: string, type: NotificationType, inApp: boolean, email: boolean) {
+    return this.prisma.notificationPreference.upsert({
+      where: { userId_type: { userId, type } },
+      create: { userId, type, inApp, email },
+      update: { inApp, email },
     });
   }
 

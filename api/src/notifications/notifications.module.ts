@@ -2,12 +2,12 @@ import { Module } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
 import { NotificationsController } from './notifications.controller';
 import { EmailService } from './email.service';
+import { EmailLogService } from './email-log.service';
 
-// No cron jobs here on purpose: timesheet reminders and notification schedulers
-// run only in the main backend so they never fire twice.
+// Reminder schedulers / crons stay in the main backend only.
 @Module({
   controllers: [NotificationsController],
-  providers: [NotificationsService, EmailService],
-  exports: [NotificationsService, EmailService],
+  providers: [NotificationsService, EmailService, EmailLogService],
+  exports: [NotificationsService, EmailService, EmailLogService],
 })
 export class NotificationsModule {}

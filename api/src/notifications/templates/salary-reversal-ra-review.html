@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #333; line-height: 1.6; }
+        .container { max-width: 900px; margin: 20px auto; padding: 20px; border: 1px solid #eee; border-radius: 10px; }
+        .header { border-bottom: 2px solid #6366f1; padding-bottom: 10px; margin-bottom: 20px; }
+        .footer, .muted { font-size: 12px; color: #666; }
+        .footer { margin-top: 30px; border-top: 1px solid #eee; padding-top: 10px; }
+        .btn { display: inline-block; padding: 10px 20px; background-color: #6366f1; color: white; text-decoration: none; border-radius: 5px; margin-top: 20px; }
+        table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+        th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #eee; font-size: 13px; }
+        th { background: #f8f8fb; }
+        .alert-box { background: #fff8e6; border: 1px solid #f6d28b; padding: 12px 16px; border-radius: 6px; margin: 15px 0; font-size: 13px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header"><h2>Salary Reversal Confirmation (1st – 3rd)</h2></div>
+        <p>Hello {{raName}},</p>
+        <p>Please review the eligible cases for salary reversal against timesheet deductions made during the previous six months for <strong>{{periodLabel}}</strong>.</p>
+        <p><strong>{{employeeCount}}</strong> direct report(s) have recorded past deductions eligible for your reversal review.</p>
+        
+        <table>
+            <thead>
+                <tr>
+                    <th>Employee</th>
+                    <th>Email</th>
+                    <th>Deduction Period</th>
+                    <th>Deducted Dates</th>
+                </tr>
+            </thead>
+            <tbody>{{rows}}</tbody>
+        </table>
+
+        <div class="alert-box">
+            <strong>Important Review Deadline: {{confirmationDeadline}} (end of the 3rd in IST).</strong><br>
+            The RA must review and confirm the eligible cases for salary reversal by the 3rd of the month.<br>
+            <em>If no confirmation is received by the 3rd, the salary deduction will not be reversed and will remain unchanged.</em>
+        </div>
+
+        <a href="{{reviewUrl}}" class="btn">Review Salary Reversals</a>
+
+        <div class="footer">
+            <p>This review includes only employees assigned directly to you who had deductions during the previous six months.</p>
+            <p>Newel Planner · Automated salary reversal review</p>
+        </div>
+    </div>
+</body>
+</html>
+

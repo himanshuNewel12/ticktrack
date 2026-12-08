@@ -1,12 +1,12 @@
 import { Controller, Get, Post, Body, Query, UseGuards } from '@nestjs/common';
-import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { AttendanceService } from './attendance.service';
-import { CheckInDto, CheckOutDto } from './dto/attendance.dto';
+import { CheckInDto, CheckOutDto, DailySummaryDto } from './dto/attendance.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard, PermissionsGuard } from '../auth/guards/rbac.guard';
 import { Permissions } from '../auth/decorators/rbac.decorator';
 import { Permission } from '../auth/constants/rbac.constants';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 
 @ApiTags('Attendance')
 @ApiBearerAuth()
@@ -37,5 +37,15 @@ export class AttendanceController {
   @ApiOperation({ summary: 'Check out to mark the end of the workday' })
   checkOut(@CurrentUser('userId') userId: string, @Body() dto: CheckOutDto) {
     return this.attendanceService.checkOut(userId, dto);
+  }
+
+  @Get('summary')
+  @Permissions(Permission.ATTENDANCE_READ)
+  @ApiOperation({ summary: 'Get the daily attendance summary for a given date' })
+  getDailySummary(
+    @CurrentUser('userId') userId: string,
+    @Query() query: DailySummaryDto,
+  ) {
+    return this.attendanceService.getDailySummary(userId, query.date, query.timeZone);
   }
 }

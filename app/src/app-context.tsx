@@ -51,11 +51,14 @@ function migrateCachedTask(task: any): Task {
   return task;
 }
 
-/** Offline-queued request bodies saved before "watcherIds" was renamed to "informerIds". */
+/**
+ * The UI calls them "informers" but the backend API still expects "watcherIds".
+ * Offline-queued bodies may hold the UI name, so send the API name.
+ */
 function migrateQueuedBody(body: Record<string, unknown>): Record<string, unknown> {
-  if (body && "watcherIds" in body && !("informerIds" in body)) {
-    const { watcherIds, ...rest } = body;
-    return { ...rest, informerIds: watcherIds };
+  if (body && "informerIds" in body) {
+    const { informerIds, ...rest } = body;
+    return "watcherIds" in rest ? rest : { ...rest, watcherIds: informerIds };
   }
   return body;
 }
@@ -362,7 +365,8 @@ function normalizeActivity(act: any): Task {
     assigneeIds: uniqueActAssigneeIds,
     assignees: normalizedAssignees.length > 0 ? normalizedAssignees : null,
     assigneeName: assigneeName || null,
-    informers: Array.isArray(act.informers) ? act.informers.map((w: any) => ({ id: w.userId ?? w.id, name: w.name, email: w.email })) : null,
+    // Backend field is "watchers"; the app shows them as informers.
+    informers: Array.isArray(act.watchers ?? act.informers) ? (act.watchers ?? act.informers).map((w: any) => ({ id: w.userId ?? w.id, name: w.name, email: w.email })) : null,
     escalators: Array.isArray(act.escalators) ? act.escalators.map((e: any) => ({ id: e.userId ?? e.id, name: e.name, email: e.email })) : null,
     isEscalator: Boolean(act.isEscalator),
     source: "activity",
@@ -1227,7 +1231,7 @@ export function AppProvider({ children }: PropsWithChildren) {
       // Recurring series don't store "assigned by" yet, so only one-off tasks send it.
       ...(!isRecurring && payload.assignedById ? { assignedById: String(payload.assignedById) } : {}),
       // Informers and escalators, like assignedBy, are stored on one-off tasks only.
-      ...(!isRecurring && Array.isArray(payload.informerIds) && payload.informerIds.length ? { informerIds: (payload.informerIds as any[]).map(String) } : {}),
+      ...(!isRecurring && Array.isArray(payload.informerIds) && payload.informerIds.length ? { watcherIds: (payload.informerIds as any[]).map(String) } : {}),
       ...(!isRecurring && Array.isArray(payload.escalatorIds) && payload.escalatorIds.length ? { escalatorIds: (payload.escalatorIds as any[]).map(String) } : {}),
     };
 
@@ -1438,7 +1442,7 @@ export function AppProvider({ children }: PropsWithChildren) {
           body.removeDescriptionAudio = true;
         }
         if (payload.assigneeIds !== undefined) body.assigneeIds = payload.assigneeIds;
-        if (payload.informerIds !== undefined) body.informerIds = payload.informerIds;
+        if (payload.informerIds !== undefined) body.watcherIds = payload.informerIds;
         if (payload.escalatorIds !== undefined) body.escalatorIds = payload.escalatorIds;
         if (payload.due_date !== undefined) {
           if (payload.due_date) {
@@ -1869,7 +1873,7 @@ export function AppProvider({ children }: PropsWithChildren) {
   const loadFollowing = async () => {
     if (!token) return { informed: [] as Task[], escalations: [] as Task[] };
     const [w, e] = await Promise.all([
-      api<{ data?: any[] }>("/activities/informed?limit=100", {}, token).catch(() => null),
+      api<{ data?: any[] }>("/activities/watching?limit=100", {}, token).catch(() => null),
       api<{ data?: any[] }>("/activities/escalations?limit=100", {}, token).catch(() => null),
     ]);
     const parse = (res: any) => ((res?.data ?? []) as any[]).map(normalizeActivity);

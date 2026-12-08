@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #333; line-height: 1.6; }
+        .container { max-width: 1200px; margin: 20px auto; padding: 20px; border: 1px solid #eee; border-radius: 10px; }
+        .header { border-bottom: 2px solid #6366f1; padding-bottom: 10px; margin-bottom: 20px; }
+        .footer, .muted { font-size: 12px; color: #666; }
+        .footer { margin-top: 30px; border-top: 1px solid #eee; padding-top: 10px; }
+        .btn { display: inline-block; padding: 10px 20px; background-color: #6366f1; color: white; text-decoration: none; border-radius: 5px; margin-top: 20px; }
+        table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+        th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid #eee; font-size: 13px; }
+        th { background: #f8f8fb; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header"><h2>Monthly Timesheet Report for HR</h2></div>
+        <p>Hello HR Team,</p>
+        <p>The consolidated timesheet noncompliance report for <strong>{{periodLabel}}</strong> is ready.</p>
+        <p><strong>Reporting window:</strong> {{periodStart}} to {{periodEnd}} (27th of the previous month through 26th of the current month).</p>
+        <p><strong>{{employeeCount}}</strong> employee record(s); <strong>{{deductionDayCount}}</strong> recorded deduction day(s) for HR review, excluding <strong>{{manualReviewCount}}</strong> case(s) requiring manual review.</p>
+        <table>
+            <thead><tr><th>Employee</th><th>Department</th><th>Direct RA</th><th>Proposed days / dates</th><th>Confirmed days / dates</th><th>Confirmation source</th><th>Reason</th><th>Deduction days for HR review</th></tr></thead>
+            <tbody>{{rows}}</tbody>
+        </table>
+        <p>“Automatically confirmed” means the RA did not respond by the end of the 1st in IST and the original dates were retained. “Manual review / no automatic deduction” identifies exceptions without a deduction-day value.</p>
+        <p>HR determines and processes any salary deduction after reviewing this report.</p>
+        <a href="{{reportUrl}}" class="btn">Open Monthly Report</a>
+        <div class="footer"><p>Reporting period: {{period}}.</p><p>Newel Planner · Automated monthly report</p></div>
+    </div>
+</body>
+</html>

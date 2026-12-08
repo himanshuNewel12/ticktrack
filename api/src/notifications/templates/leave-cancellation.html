@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #333; line-height: 1.6; }
+        .container { max-width: 640px; margin: 20px auto; padding: 20px; border: 1px solid #eee; border-radius: 10px; }
+        .header { border-bottom: 2px solid #ef4444; padding-bottom: 10px; margin-bottom: 20px; }
+        .verdict { display: inline-block; border-radius: 6px; padding: 6px 14px; font-size: 15px; font-weight: 700; background: #fee2e2; color: #b91c1c; }
+        table.detail { width: 100%; border-collapse: collapse; margin: 16px 0; }
+        table.detail td { padding: 7px 10px; border-bottom: 1px solid #f0f0f0; vertical-align: top; font-size: 14px; }
+        table.detail td.label { color: #666; width: 200px; background: #fafafb; font-weight: 600; }
+        .note { background: #fef2f2; border-left: 3px solid #ef4444; padding: 10px 14px; margin: 16px 0; font-size: 14px; color: #991b1b; }
+        .footer { font-size: 12px; color: #777; margin-top: 28px; border-top: 1px solid #eee; padding-top: 10px; }
+        .cta { display: inline-block; background: #6366f1; color: #fff !important; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h2>Newel Planner — Leave Cancelled</h2>
+        </div>
+        <p>Hello {{approverName}},</p>
+        <p>
+            Please note that the leave request for <strong>{{employeeName}}</strong> ({{dateRange}}) has been
+            <span class="verdict">CANCELLED</span> by the employee.
+        </p>
+
+        <table class="detail">
+            <tr><td class="label">Employee</td><td>{{employeeName}}{{employeeCodeSuffix}}</td></tr>
+            <tr><td class="label">Department</td><td>{{department}}</td></tr>
+            <tr><td class="label">Leave type</td><td>{{leaveTypeName}}</td></tr>
+            <tr><td class="label">Dates</td><td>{{dateRange}}</td></tr>
+            <tr><td class="label">Duration</td><td>{{durationLabel}}</td></tr>
+            <tr><td class="label">Prior status</td><td>{{previousStatus}}</td></tr>
+            <tr><td class="label">Cancellation reason</td><td><strong>{{cancellationReason}}</strong></td></tr>
+            {{originalReasonRow}}
+            <tr><td class="label">Cancelled on</td><td>{{cancelledAt}}</td></tr>
+        </table>
+
+        <div class="note">
+            {{balanceNote}}
+        </div>
+
+        <p><a class="cta" href="{{link}}">View Leaves in Newel Planner</a></p>
+
+        <div class="footer">
+            <p>This is an automated notification from Newel Planner. Please do not reply directly.</p>
+        </div>
+    </div>
+</body>
+</html>

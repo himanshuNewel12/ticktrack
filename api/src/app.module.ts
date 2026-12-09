@@ -17,6 +17,7 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { ListsModule } from './lists/lists.module';
 import { FilesModule } from './files/files.module';
 import { AppCrashLogsModule } from './app-crash-logs/app-crash-logs.module';
+import { HealthController } from './health.controller';
 
 /**
  * Mobile application API. Uses the same PostgreSQL database / tables as the main backend.
@@ -44,6 +45,7 @@ import { AppCrashLogsModule } from './app-crash-logs/app-crash-logs.module';
     FilesModule,
     AppCrashLogsModule,
   ],
+  controllers: [HealthController],
   providers: [
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
     { provide: APP_INTERCEPTOR, useClass: LoggingInterceptor },

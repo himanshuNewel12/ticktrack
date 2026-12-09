@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { requestContext } from '../common/request-context';
+import { ensureSchema } from './ensure-schema';
 
 const MODELS_TO_AUDIT = [
   'User', 'Project', 'Freelancer', 'Vendor', 'Allocation',
@@ -16,6 +17,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async onModuleInit() {
     this._registerAuditMiddleware();
     await this.$connect();
+    await ensureSchema(this);
   }
 
   async onModuleDestroy() {

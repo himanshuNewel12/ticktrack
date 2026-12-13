@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType }
 import { ColorValue, Linking, Modal, PanResponder, Pressable, ScrollView, Switch, Text, View, Share, Platform } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { Fab } from "@/src/components/fab";
+import { useTabAddAction } from "@/src/components/tab-add-action";
 import { TaskComposer, type ComposerKind } from "@/src/components/task-composer";
 import { TaskDetailModal } from "@/src/components/task-detail-modal";
 import { TaskEditModal } from "@/src/components/task-edit-modal";
@@ -66,6 +66,8 @@ export default function CalendarScreen() {
   const [menu, setMenu] = useState(false);
   const [selected, setSelected] = useState(new Date());
   const [composer, setComposer] = useState<ComposerKind | null>(null);
+  // The "+" in the tab bar opens this screen's composer while it is focused.
+  useTabAddAction(() => setComposer("task"));
 
   // Modals & Panels requested by user from screenshots
   const [viewOptionsModal, setViewOptionsModal] = useState(false);
@@ -356,7 +358,6 @@ export default function CalendarScreen() {
         </ScrollView>
       </View>
 
-      <Fab onPress={() => setComposer("task")} testID="calendar-add-fab" />
       <TaskComposer kind={composer} onClose={() => setComposer(null)} defaultDue={format(selected, "yyyy-MM-dd")} />
 
       {/* 3-Dots Dropdown Menu */}

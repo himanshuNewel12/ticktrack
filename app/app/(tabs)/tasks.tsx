@@ -13,7 +13,7 @@ const isImageUri = (url?: string | null) => {
 
 import * as Haptics from "expo-haptics";
 import { SkeletonTaskList } from "@/src/components/skeleton-task-card";
-import { Fab } from "@/src/components/fab";
+import { useTabAddAction } from "@/src/components/tab-add-action";
 // import { ClockWidget } from "@/src/components/clock-widget"; // clock-in disabled
 import { TaskComposer, type ComposerKind } from "@/src/components/task-composer";
 import { ConfirmDeleteModal } from "@/src/components/confirm-delete-modal";
@@ -99,6 +99,8 @@ export default function TasksScreen() {
   } = useApp();
   const [clockModal, setClockModal] = useState(false);
   const [composer, setComposer] = useState<ComposerKind | null>(null);
+  // The "+" in the tab bar opens this screen's composer while it is focused.
+  useTabAddAction(() => setComposer("task"));
   const inboxList = useMemo(() => lists.find((item) => item.system), [lists]);
   const [selection, setSelection] = useState<Selection>({ kind: "smart", key: "today" });
   const [allDatesScope, setAllDatesScope] = useState<"all" | "mine" | "other">("mine");
@@ -1434,7 +1436,6 @@ export default function TasksScreen() {
         </View>
       ) : null}
 
-      <Fab onPress={() => setComposer("task")} testID="add-task-fab" />
 
       <TaskComposer
         kind={composer}

@@ -7,6 +7,9 @@ import { formatDdMmmYyyy } from '../common/format-date.util';
 import type { MonthlyHREmail, MonthlyReviewEmail } from './monthly-timesheet-email.types';
 import type { SalaryReversalHREmail, SalaryReversalReviewEmail } from './salary-reversal-email.types';
 
+/** Template keys whose values are pre-built HTML fragments (see renderTemplate). */
+const RAW_HTML_KEY = /^(rows|.+Row|.+Block|.+Note)$/;
+
 @Injectable()
 export class EmailService {
   private transporter: nodemailer.Transporter;
@@ -243,16 +246,24 @@ export class EmailService {
     return `"${this.configService.get<string>('TRACKER_SMTP_FROM_NAME') ?? 'Newel Weekly Status Update'}" <${address}>`;
   }
 
+  /**
+   * Simple template engine: replaces {{key}} with data[key].
+   *
+   * Every value is HTML-escaped by default (finding F-16). Only keys that by convention
+   * carry pre-built markup (`rows`, `…Row`, `…Block`, `…Note`) are inserted as-is; the code
+   * that builds those fragments escapes any user-supplied text inside them.
+   */
   private renderTemplate(templateName: string, data: Record<string, any>): string {
     const templatePath = path.join(__dirname, 'templates', `${templateName}.html`);
     let content = fs.readFileSync(templatePath, 'utf8');
-    
-    // Simple template engine: replace {{key}} with data[key]
+
     Object.keys(data).forEach(key => {
       const regex = new RegExp(`{{${key}}}`, 'g');
-      content = content.replace(regex, () => String(data[key] ?? ''));
+      const value = String(data[key] ?? '');
+      const html = RAW_HTML_KEY.test(key) ? value : this.escapeHtml(value);
+      content = content.replace(regex, () => html);
     });
-    
+
     return content;
   }
 
@@ -278,12 +289,12 @@ export class EmailService {
       return `<tr><td>${this.escapeHtml(employee.name || employee.email)}</td><td>${this.escapeHtml(employee.email)}</td><td>${employee.missingDates.length}</td><td>${dates}</td></tr>`;
     }).join('');
     const html = this.renderTemplate('timesheet-missing-ra', {
-      raName: this.escapeHtml(raName),
-      weekLabel: this.escapeHtml(weekLabel),
+      raName: raName,
+      weekLabel: weekLabel,
       employeeCount: employees.length,
       missingDayCount: employees.reduce((count, employee) => count + employee.missingDates.length, 0),
       rows,
-      link: this.escapeHtml(this.appUrl('/timesheets/missing-entries')),
+      link: this.appUrl('/timesheets/missing-entries'),
     });
     return this.send(ra.email, `Missing timesheet entries: ${weekLabel}`, html);
   }
@@ -296,8 +307,8 @@ export class EmailService {
   ) {
     const raName = [ra.firstName, ra.lastName].filter(Boolean).join(' ').trim() || ra.email;
     const html = this.renderTemplate('timesheet-all-clear-ra', {
-      raName: this.escapeHtml(raName),
-      weekLabel: this.escapeHtml(weekLabel),
+      raName: raName,
+      weekLabel: weekLabel,
       reporteeCount,
     });
     return this.send(ra.email, `Timesheets complete: ${weekLabel}`, html);
@@ -328,16 +339,16 @@ export class EmailService {
       '</td><td>' + this.monthlyTimesheetDateList(employee.missingDates) + '</td></tr>',
     ).join('') || '<tr><td colspan="4">No pending direct-report entries for this reporting window.</td></tr>';
     const html = this.renderTemplate('timesheet-monthly-ra-review', {
-      raName: this.escapeHtml(raName),
-      period: this.escapeHtml(details.period),
-      periodLabel: this.escapeHtml(details.periodLabel),
-      periodStart: this.escapeHtml(formatDdMmmYyyy(details.periodStart) || details.periodStart),
-      periodEnd: this.escapeHtml(formatDdMmmYyyy(details.periodEnd) || details.periodEnd),
-      confirmationDeadline: this.escapeHtml(deadlineLabel),
+      raName: raName,
+      period: details.period,
+      periodLabel: details.periodLabel,
+      periodStart: formatDdMmmYyyy(details.periodStart) || details.periodStart,
+      periodEnd: formatDdMmmYyyy(details.periodEnd) || details.periodEnd,
+      confirmationDeadline: deadlineLabel,
       employeeCount: details.employees.length,
       missingDayCount: details.employees.reduce((count, employee) => count + employee.missingDates.length, 0),
       rows,
-      reviewUrl: this.escapeHtml(details.reviewUrl),
+      reviewUrl: details.reviewUrl,
     });
     return this.send(
       ra.email,
@@ -381,15 +392,15 @@ export class EmailService {
         '</td><td>' + deduction + '</td></tr>';
     }).join('') || '<tr><td colspan="8">No noncompliance records for this reporting window.</td></tr>';
     const html = this.renderTemplate('timesheet-monthly-hr-report', {
-      period: this.escapeHtml(details.period),
-      periodLabel: this.escapeHtml(details.periodLabel),
-      periodStart: this.escapeHtml(formatDdMmmYyyy(details.periodStart) || details.periodStart),
-      periodEnd: this.escapeHtml(formatDdMmmYyyy(details.periodEnd) || details.periodEnd),
+      period: details.period,
+      periodLabel: details.periodLabel,
+      periodStart: formatDdMmmYyyy(details.periodStart) || details.periodStart,
+      periodEnd: formatDdMmmYyyy(details.periodEnd) || details.periodEnd,
       employeeCount: details.rows.length,
       deductionDayCount: details.rows.reduce((count, row) => count + (row.deductionDays ?? 0), 0),
       manualReviewCount: details.rows.filter((row) => row.deductionDays === null).length,
       rows,
-      reportUrl: this.escapeHtml(details.reportUrl),
+      reportUrl: details.reportUrl,
     });
     return this.send(
       to,
@@ -433,13 +444,13 @@ export class EmailService {
       '</td><td>' + this.monthlyTimesheetDateList(employee.deductedDates) + '</td></tr>',
     ).join('') || '<tr><td colspan="4">No eligible reversal records for this reporting window.</td></tr>';
     const html = this.renderTemplate('salary-reversal-ra-review', {
-      raName: this.escapeHtml(raName),
-      period: this.escapeHtml(details.period),
-      periodLabel: this.escapeHtml(details.periodLabel),
-      confirmationDeadline: this.escapeHtml(deadlineLabel),
+      raName: raName,
+      period: details.period,
+      periodLabel: details.periodLabel,
+      confirmationDeadline: deadlineLabel,
       employeeCount: details.employees.length,
       rows,
-      reviewUrl: this.escapeHtml(details.reviewUrl),
+      reviewUrl: details.reviewUrl,
     });
     return this.send(
       ra.email,
@@ -470,12 +481,12 @@ export class EmailService {
         '<td>' + this.escapeHtml(row.reason || '—') + '</td></tr>';
     }).join('') || '<tr><td colspan="8">No approved salary reversals for this reporting window.</td></tr>';
     const html = this.renderTemplate('salary-reversal-hr-report', {
-      period: this.escapeHtml(details.period),
-      periodLabel: this.escapeHtml(details.periodLabel),
+      period: details.period,
+      periodLabel: details.periodLabel,
       employeeCount: details.totalEmployees,
       totalReversedDays: details.totalReversedDays,
       rows,
-      reportUrl: this.escapeHtml(details.reportUrl),
+      reportUrl: details.reportUrl,
     });
     return this.send(
       to,
@@ -721,7 +732,7 @@ export class EmailService {
       regularizationDate: data.regularizationDate,
       decidedAt: data.decidedAt,
       decisionRemarksRow: data.decisionRemarks
-        ? `<tr><td class="label">Approver remarks</td><td>${data.decisionRemarks}</td></tr>`
+        ? `<tr><td class="label">Approver remarks</td><td>${this.escapeHtml(data.decisionRemarks)}</td></tr>`
         : '',
       reason: data.reason,
       requestedIn: data.requestedIn,
@@ -780,7 +791,7 @@ export class EmailService {
       dateRange: data.dateRange,
       durationLabel: data.durationLabel,
       sandwichRow: data.sandwichDays
-        ? `<tr><td class="label">Sandwich days included</td><td>${data.sandwichDays}</td></tr>`
+        ? `<tr><td class="label">Sandwich days included</td><td>${this.escapeHtml(String(data.sandwichDays))}</td></tr>`
         : '',
       reason: data.reason || '—',
       balanceLabel: data.balanceLabel,
@@ -828,7 +839,7 @@ export class EmailService {
       approverRoleSuffix: data.approverRole ? ` (${data.approverRole})` : '',
       decidedAt: data.decidedAt,
       decisionRemarksRow: data.decisionRemarks
-        ? `<tr><td class="label">Approver remarks</td><td>${data.decisionRemarks}</td></tr>`
+        ? `<tr><td class="label">Approver remarks</td><td>${this.escapeHtml(data.decisionRemarks)}</td></tr>`
         : '',
       leaveTypeName: data.leaveTypeName,
       dateRange: data.dateRange,
@@ -882,7 +893,7 @@ export class EmailService {
       previousStatus: data.previousStatus,
       cancellationReason: data.cancellationReason,
       originalReasonRow: data.originalReason
-        ? `<tr><td class="label">Original reason</td><td>${data.originalReason}</td></tr>`
+        ? `<tr><td class="label">Original reason</td><td>${this.escapeHtml(data.originalReason)}</td></tr>`
         : '',
       cancelledAt: data.cancelledAt,
       balanceNote: data.balanceRestored
@@ -932,7 +943,7 @@ export class EmailService {
       durationLabel: data.durationLabel,
       cancelReason: data.cancelReason,
       originalReasonRow: data.originalReason
-        ? `<tr><td class="label">Original reason</td><td>${data.originalReason}</td></tr>`
+        ? `<tr><td class="label">Original reason</td><td>${this.escapeHtml(data.originalReason)}</td></tr>`
         : '',
       requestedAt: data.requestedAt,
       link: this.appUrl('/leaves'),
@@ -980,7 +991,7 @@ export class EmailService {
       approverRoleSuffix: data.approverRole ? ` (${data.approverRole})` : '',
       decidedAt: data.decidedAt,
       decisionRemarksRow: data.decisionRemarks
-        ? `<tr><td class="label">Approver remarks</td><td>${data.decisionRemarks}</td></tr>`
+        ? `<tr><td class="label">Approver remarks</td><td>${this.escapeHtml(data.decisionRemarks)}</td></tr>`
         : '',
       leaveTypeName: data.leaveTypeName,
       dateRange: data.dateRange,
@@ -1029,7 +1040,7 @@ export class EmailService {
       window: data.window,
       creatorName: data.creatorName,
       remarksBlock: data.remarks
-        ? `<p><span class="label">Note:</span> ${data.remarks}</p>`
+        ? `<p><span class="label">Note:</span> ${this.escapeHtml(data.remarks)}</p>`
         : '',
       // FRONTEND_URL is configured with a trailing slash, so strip it rather
       // than emit a "//todo" link.
@@ -1076,8 +1087,8 @@ export class EmailService {
       headline,
       intro,
       taskBlock,
-      projectName: this.escapeHtml(data.projectName),
-      assignedBy: this.escapeHtml(data.assignedBy),
+      projectName: data.projectName,
+      assignedBy: data.assignedBy,
       priorityBlock: data.priority && !isDigest
         ? `<p><span class="label">Priority:</span> ${this.escapeHtml(data.priority)}</p>`
         : '',

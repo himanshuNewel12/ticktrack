@@ -1,15 +1,11 @@
 import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { CRStatus, NotificationType } from '@prisma/client';
-import * as ExcelJS from 'exceljs';
-import { Readable } from 'stream';
 import { CreateTaskDto } from './dto/create-task.dto';
 import { UpdateTaskDto } from './dto/update-task.dto';
-import { QueryTaskUploadHistoryDto } from './dto/query-task-upload-history.dto';
-import { QueryTaskBulkUploadHistoryDto } from './dto/query-task-bulk-upload-history.dto';
 import { PrismaService } from '../prisma/prisma.service';
+import { projectAccessWhere } from '../projects/project-access';
 import { NotificationsService } from '../notifications/notifications.service';
 import { EmailService } from '../notifications/email.service';
-import { ExportService } from '../reports/export.service';
 import { deriveDailyEffort } from './daily-effort.util';
 import {
   checkSubtaskEffortCeiling,
@@ -84,7 +80,6 @@ export class TasksService {
     private prisma: PrismaService,
     private notificationsService: NotificationsService,
     private emailService: EmailService,
-    private exportService: ExportService,
   ) {}
 
   /**
@@ -185,1348 +180,8 @@ export class TasksService {
     }
   }
 
-  /**
-   * Build a styled .xlsx WBS template: a "WBS" sheet with a header row, dropdown
-   * data-validations on WBS Level / Priority / Status, one example row, plus an
-   * "Instructions" sheet documenting every column.
-   */
-  async generateWbsTemplate(): Promise<Buffer> {
-    const taskTypes = await this.prisma.taskTypeMaster.findMany({
-      where: { isActive: true },
-      select: { name: true },
-      orderBy: { name: 'asc' },
-    });
-    const taskTypeNames = taskTypes.map((t) => t.name);
-
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet('WBS');
-
-    const headerRow = sheet.addRow(WBS_COLUMNS.map((c) => c.header));
-    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2B579A' } };
-    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-    headerRow.alignment = { vertical: 'middle' };
-
-    // Example rows: a TASK at root, then a SUBTASK that points to that TASK.
-    sheet.addRow([
-      'Login feature', 'Build the login experience', 'TASK', '', '', 'NestJS, Prisma',
-      'HIGH', 'BACKLOG', taskTypeNames[0] ?? '', '2026-01-05', '2026-01-20', 40, 3, 0,
-    ]);
-    sheet.addRow([
-      'Build login form', 'UI + validation', 'SUBTASK', 'Login feature', '', 'React',
-      'MEDIUM', 'WIP', taskTypeNames[0] ?? '', '2026-01-06', '2026-01-12', 16, 2, 25,
-    ]);
-
-    // Column widths + frozen header.
-    sheet.columns.forEach((col, i) => {
-      col.width = Math.max(WBS_COLUMNS[i].header.length + 4, 16);
-    });
-    sheet.views = [{ state: 'frozen', ySplit: 1 }];
-
-    // Dropdown validations (rows 2..1000) on the enum columns.
-    const addList = (key: string, values: string[]) => {
-      const colNum = WBS_COLUMNS.findIndex((c) => c.key === key) + 1;
-      for (let r = 2; r <= 1000; r++) {
-        sheet.getCell(r, colNum).dataValidation = {
-          type: 'list',
-          allowBlank: true,
-          formulae: [`"${values.join(',')}"`],
-        };
-      }
-    };
-    addList('wbslevel', WBS_LEVELS);
-    addList('priority', WBS_PRIORITIES);
-    addList('status', WBS_STATUSES);
-    if (taskTypeNames.length) addList('tasktype', taskTypeNames);
-
-    // Instructions sheet.
-    const help = workbook.addWorksheet('Instructions');
-    const helpHeader = help.addRow(['Column', 'Required', 'Notes']);
-    helpHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2B579A' } };
-    helpHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-    WBS_COLUMNS.forEach((c) => help.addRow([c.header, c.required ? 'Yes' : 'No', c.note]));
-    help.columns[0].width = 18;
-    help.columns[1].width = 10;
-    help.columns[2].width = 80;
-
-    return Buffer.from(await workbook.xlsx.writeBuffer());
-  }
-
-  /**
-   * Parse an uploaded .xlsx/.csv WBS file and bulk-create tasks for a project.
-   * Validates per row, returns { imported, skipped, errors } so the caller can
-   * surface a row-by-row report. Valid rows are imported even if others fail.
-   */
-  async uploadWbs(
-    file: Express.Multer.File,
-    projectId: string,
-    user: { id: string; role: string },
-  ): Promise<{ imported: number; skipped: number; errors: { row: number; message: string }[] }> {
-    if (!['ADMIN', 'PM', 'TL'].includes(user.role)) {
-      throw new ForbiddenException('Only PMs, TLs, and Admins can import tasks');
-    }
-    if (!projectId) throw new BadRequestException('projectId is required');
-    const project = await this.prisma.project.findUnique({ where: { id: projectId } });
-    if (!project) throw new NotFoundException(`Project ${projectId} not found`);
-
-    // ── Parse the workbook (.csv via stream, .xlsx via buffer load) ──────────
-    const workbook = new ExcelJS.Workbook();
-    try {
-      if (file.originalname.toLowerCase().endsWith('.csv')) {
-        const stream = new Readable();
-        stream.push(file.buffer);
-        stream.push(null);
-        await workbook.csv.read(stream);
-      } else {
-        await (workbook.xlsx as any).load(file.buffer);
-      }
-    } catch {
-      throw new BadRequestException('Could not parse file. Please upload a valid .xlsx or .csv file.');
-    }
-
-    const worksheet = workbook.worksheets[0];
-    if (!worksheet) throw new BadRequestException('File contains no worksheets.');
-
-    // ── Map headers → column index (case-insensitive, ignores non-alphanumerics) ──
-    const normalise = (s: unknown) => (s ?? '').toString().toLowerCase().replace(/[^a-z0-9]/g, '');
-    const headerRow = worksheet.getRow(1).values as any[];
-    const colIndex: Record<string, number> = {};
-    headerRow.forEach((h, i) => {
-      if (h) colIndex[normalise(h)] = i;
-    });
-    if (colIndex['title'] === undefined) {
-      throw new BadRequestException('Missing required column "Title".');
-    }
-    if (colIndex['assigneeemail'] === undefined) {
-      throw new BadRequestException('Missing required column "Assignee Email".');
-    }
-
-    const cell = (row: ExcelJS.Row, key: string): string => {
-      const idx = colIndex[key];
-      if (idx === undefined) return '';
-      const v = row.getCell(idx).value as any;
-      if (v == null) return '';
-      if (v instanceof Date) return v.toISOString().substring(0, 10);
-      if (typeof v === 'object' && 'text' in v) return String(v.text).trim(); // rich text / hyperlink
-      return String(v).trim();
-    };
-
-    const errors: { row: number; message: string }[] = [];
-    type ParsedRow = {
-      rowNum: number;
-      data: any;
-      wbsLevel: string;
-      parentTitle: string;
-      email: string;
-      skillNames: string[];
-      taskTypeName: string;
-    };
-    const parsedRows: ParsedRow[] = [];
-    const emailsToResolve = new Set<string>();
-    const skillNamesToResolve = new Set<string>();
-    const taskTypeNamesToResolve = new Set<string>();
-    let skipped = 0;
-
-    // ── Pass A: validate & parse every data row ──────────────────────────────
-    for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum++) {
-      const row = worksheet.getRow(rowNum);
-      const title = cell(row, 'title');
-      const description = cell(row, 'description');
-      const wbsLevel = cell(row, 'wbslevel').toUpperCase();
-      const parentTitle = cell(row, 'parenttitle');
-      const email = cell(row, 'assigneeemail').toLowerCase();
-      const skillsRaw = cell(row, 'skills');
-      const priority = cell(row, 'priority').toUpperCase();
-      const status = cell(row, 'status').toUpperCase();
-      const taskTypeName = cell(row, 'tasktype').trim();
-      const planStart = cell(row, 'planstart');
-      const planEnd = cell(row, 'planend');
-      const planHours = cell(row, 'planhours');
-      const complexity = cell(row, 'complexity');
-      const progress = cell(row, 'progress');
-
-      // Skip fully blank rows silently.
-      if (![title, description, wbsLevel, parentTitle, email, skillsRaw, priority, status, taskTypeName, planStart, planEnd, planHours, complexity, progress].some((v) => v)) {
-        continue;
-      }
-
-      const rowErrors: string[] = [];
-      if (!title) rowErrors.push('Title is required');
-      if (!email) rowErrors.push('Assignee Email is required');
-      if (wbsLevel && !WBS_LEVELS.includes(wbsLevel)) rowErrors.push(`Invalid WBS Level "${wbsLevel}"`);
-      if (priority && !WBS_PRIORITIES.includes(priority)) rowErrors.push(`Invalid Priority "${priority}"`);
-      if (status && !WBS_STATUSES.includes(status)) rowErrors.push(`Invalid Status "${status}"`);
-      // A SUBTASK must explicitly belong to a task.
-      if (wbsLevel === 'SUBTASK' && !parentTitle) rowErrors.push('SUBTASK requires a Parent Title — the task it belongs to');
-
-      const start = planStart ? new Date(planStart) : undefined;
-      const end = planEnd ? new Date(planEnd) : undefined;
-      if (planStart && isNaN(start!.getTime())) rowErrors.push('Invalid Plan Start date');
-      if (planEnd && isNaN(end!.getTime())) rowErrors.push('Invalid Plan End date');
-      if (start && end && !isNaN(start.getTime()) && !isNaN(end.getTime()) && end < start) {
-        rowErrors.push('Plan End cannot be before Plan Start');
-      }
-
-      let plannedHours: number | undefined;
-      if (planHours) {
-        plannedHours = Number(planHours);
-        if (isNaN(plannedHours) || plannedHours < 0) rowErrors.push('Plan Hours must be a number >= 0');
-      }
-      let complexityVal: number | undefined;
-      if (complexity) {
-        complexityVal = Number(complexity);
-        if (!Number.isInteger(complexityVal) || complexityVal < 1 || complexityVal > 5) rowErrors.push('Complexity must be an integer 1-5');
-      }
-      let progressPct: number | undefined;
-      if (progress) {
-        progressPct = Number(progress);
-        if (isNaN(progressPct) || progressPct < 0 || progressPct > 100) rowErrors.push('Progress% must be between 0 and 100');
-      }
-
-      if (rowErrors.length) {
-        errors.push({ row: rowNum, message: rowErrors.join('; ') });
-        skipped++;
-        continue;
-      }
-
-      if (email) emailsToResolve.add(email);
-      const skillNames = skillsRaw ? skillsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
-      skillNames.forEach((n) => skillNamesToResolve.add(n.toLowerCase()));
-      if (taskTypeName) taskTypeNamesToResolve.add(taskTypeName.toLowerCase());
-
-      parsedRows.push({
-        rowNum,
-        wbsLevel,
-        parentTitle,
-        email,
-        skillNames,
-        taskTypeName,
-        data: {
-          title,
-          description: description || undefined,
-          wbsLevel: wbsLevel || undefined,
-          priority: priority || undefined,
-          status: status || undefined,
-          plannedStart: start,
-          plannedEnd: end,
-          plannedHours: plannedHours ?? 0,
-          complexity: complexityVal,
-          progressPct: progressPct ?? 0,
-        },
-      });
-    }
-
-    if (!parsedRows.length) {
-      return { imported: 0, skipped, errors };
-    }
-
-    // ── Pre-resolve assignees & skills in one query each (avoid N+1) ─────────
-    const userByEmail = new Map<string, string>();
-    if (emailsToResolve.size) {
-      const users = await this.prisma.user.findMany({
-        where: { email: { in: [...emailsToResolve], mode: 'insensitive' } },
-        select: { id: true, email: true },
-      });
-      users.forEach((u) => userByEmail.set(u.email.toLowerCase(), u.id));
-    }
-    // Allocated users for this project — an assignee must be allocated to the
-    // project before they can be assigned a task in it (mirrors bulkUploadTasks
-    // and validateAssigneesAllocated; no startDate/endDate check, same as those).
-    const allocatedUserIds = new Set<string>();
-    const resolvedUserIds = [...new Set(userByEmail.values())];
-    if (resolvedUserIds.length) {
-      const allocations = await this.prisma.allocation.findMany({
-        where: { projectId, userId: { in: resolvedUserIds } },
-        select: { userId: true },
-      });
-      allocations.forEach((a) => a.userId && allocatedUserIds.add(a.userId));
-    }
-    const skillByName = new Map<string, string>();
-    if (skillNamesToResolve.size) {
-      const skills = await this.prisma.skill.findMany({
-        where: { name: { in: [...skillNamesToResolve], mode: 'insensitive' } },
-        select: { id: true, name: true },
-      });
-      skills.forEach((s) => skillByName.set(s.name.toLowerCase(), s.id));
-    }
-    const taskTypeByName = new Map<string, string>();
-    if (taskTypeNamesToResolve.size) {
-      const types = await this.prisma.taskTypeMaster.findMany({
-        where: { name: { in: [...taskTypeNamesToResolve], mode: 'insensitive' }, isActive: true },
-        select: { id: true, name: true },
-      });
-      types.forEach((t) => taskTypeByName.set(t.name.toLowerCase(), t.id));
-    }
-
-    // Existing tasks in the project, so Parent Title can reference a prior task too.
-    const existingTasks = await this.prisma.task.findMany({
-      where: { projectId },
-      select: {
-        id: true,
-        title: true,
-        wbsLevel: true,
-        assigneeId: true,
-        // Needed by the subtask effort ceiling below, for the case where this
-        // file's subtasks hang off a parent that already existed in the project.
-        estimatedEffort: true,
-        plannedHours: true,
-        parent: { select: { title: true } },
-      },
-    });
-    const titleToId = new Map<string, string>();
-    const titleToLevel = new Map<string, string>(); // title → WBS level (file rows take precedence)
-    existingTasks.forEach((t) => {
-      titleToId.set(t.title, t.id);
-      if (t.wbsLevel) titleToLevel.set(t.title, t.wbsLevel.toUpperCase());
-    });
-    // Duplicate detection is parent+title+assignee, NOT title alone:
-    //  - the same task title legitimately appears on multiple rows when it's
-    //    assigned to several people (title+assignee alone isn't enough either)
-    //  - the same subtask name (e.g. "Design", "Review") legitimately repeats
-    //    under different parent tasks, so title+assignee alone would wrongly
-    //    collide two unrelated subtasks that happen to share a name.
-    const dedupKeyOf = (parentTitle: string, title: string, assigneeId: string | null) =>
-      `${parentTitle}::${title}::${assigneeId ?? ''}`;
-    const dedupExisting = new Set(
-      existingTasks.map((t) => dedupKeyOf(t.parent?.title ?? '', t.title, t.assigneeId)),
-    );
-    const dedupSeen = new Set(dedupExisting);
-
-    // Drop rows whose (non-blank) Assignee Email doesn't resolve, or resolves to
-    // a user not allocated to this project — skip entirely, so they (and their
-    // titles) can't act as a parent for other rows.
-    const creatableRows = parsedRows.filter((r) => {
-      if (r.email && !userByEmail.get(r.email)) {
-        errors.push({ row: r.rowNum, message: `Assignee email "${r.email}" not found — row skipped` });
-        skipped++;
-        return false;
-      }
-      const assigneeId = r.email ? userByEmail.get(r.email) : undefined;
-      if (assigneeId && !allocatedUserIds.has(assigneeId)) {
-        errors.push({ row: r.rowNum, message: `Assignee "${r.email}" is not allocated to this project — row skipped` });
-        skipped++;
-        return false;
-      }
-      return true;
-    });
-    // Subtask rows are capped by their parent's estimate. Parent links are only
-    // resolved after the rows are written, so the check runs here against the
-    // file itself: the ceiling is the parent row's Plan Hours when this file
-    // contains that parent, otherwise the existing task of the same title. Rows
-    // are walked in file order and the ones that push the total over are skipped
-    // with a normal row-level error — one bad row never fails the whole file.
-    const withinParentCeiling = (() => {
-      const ceilings = new Map<string, number | null>();
-      const ceilingFor = (parentTitle: string): number | null => {
-        if (ceilings.has(parentTitle)) return ceilings.get(parentTitle) ?? null;
-        const parentRow = creatableRows.find((r) => r.data.title === parentTitle);
-        const ceiling = parentRow
-          ? resolveEffortHours(parentRow.data)
-          : resolveEffortHours(existingTasks.find((t) => t.title === parentTitle));
-        ceilings.set(parentTitle, ceiling);
-        return ceiling;
-      };
-
-      const used = new Map<string, number>();
-      const kept: typeof creatableRows = [];
-      for (const row of creatableRows) {
-        if (row.wbsLevel !== 'SUBTASK' || !row.parentTitle) {
-          kept.push(row);
-          continue;
-        }
-        const running = used.get(row.parentTitle) ?? 0;
-        const result = checkSubtaskEffortCeiling({
-          parentEffort: ceilingFor(row.parentTitle),
-          siblingTotal: running,
-          incomingEffort: resolveEffortHours(row.data),
-        });
-        if (result.over) {
-          errors.push({
-            row: row.rowNum,
-            message:
-              `Subtask Plan Hours cannot exceed the parent task estimate — parent "${row.parentTitle}" is ` +
-              `${formatHours(result.ceiling as number)}h, this row takes the subtasks to ${formatHours(result.total)}h — skipped`,
-          });
-          skipped++;
-          continue;
-        }
-        used.set(row.parentTitle, result.total);
-        kept.push(row);
-      }
-      return kept;
-    })();
-
-    // File rows define their own title→level (overrides existing tasks of same title).
-    withinParentCeiling.forEach((r) => titleToLevel.set(r.data.title, r.wbsLevel || ''));
-
-    // One holiday fetch per file — covers every row's plan window (see daily-effort.util.ts).
-    const holidayDates = await this.loadHolidayDatesForWindows(
-      withinParentCeiling.map((r) => ({
-        start: r.data.plannedStart,
-        end: r.data.plannedEnd,
-      })),
-    );
-
-    // ── Pass B: create tasks (then link parents) inside a transaction ────────
-    let imported = 0;
-    // Collected inside the transaction, notified after it commits: one digest per
-    // assignee rather than one mail per imported row.
-    const importedTasksByAssignee = new Map<string, string[]>();
-    await this.prisma.$transaction(async (tx) => {
-      // Tag every task this upload creates so a later "undo" can delete ONLY
-      // these tasks — never manual/pre-existing ones (mirrors BulkUploadBatch).
-      const batch = await tx.taskUploadBatch.create({
-        data: { projectId, uploadedById: user.id, fileName: file.originalname },
-      });
-
-      const created: { id: string; rowNum: number; wbsLevel: string; parentTitle: string }[] = [];
-
-      for (const r of withinParentCeiling) {
-        // `creatableRows` already dropped rows with blank/unresolved emails, so this is always resolved.
-        const assigneeId = userByEmail.get(r.email)!;
-        const dedupKey = dedupKeyOf(r.parentTitle || '', r.data.title, assigneeId);
-        if (dedupSeen.has(dedupKey)) {
-          const parentLabel = r.parentTitle ? ` under "${r.parentTitle}"` : '';
-          const message = dedupExisting.has(dedupKey)
-            ? `Task "${r.data.title}"${parentLabel} is already assigned to this user in this project — skipped`
-            : `Duplicate row for task "${r.data.title}"${parentLabel} with the same assignee — skipped, first occurrence used`;
-          errors.push({ row: r.rowNum, message });
-          skipped++;
-          continue;
-        }
-        dedupSeen.add(dedupKey);
-
-        const skillIds = r.skillNames
-          .map((n) => skillByName.get(n.toLowerCase()))
-          .filter((id): id is string => !!id);
-        const unknownSkills = r.skillNames.filter((n) => !skillByName.has(n.toLowerCase()));
-        if (unknownSkills.length) {
-          errors.push({ row: r.rowNum, message: `Unknown skill(s) ignored: ${unknownSkills.join(', ')}` });
-        }
-
-        const taskTypeMasterId = r.taskTypeName
-          ? taskTypeByName.get(r.taskTypeName.toLowerCase())
-          : undefined;
-        if (r.taskTypeName && !taskTypeMasterId) {
-          errors.push({ row: r.rowNum, message: `Task type "${r.taskTypeName}" not found — task created without a type` });
-        }
-
-        const { complexity: rowComplexity, ...rowData } = r.data;
-        const task = await tx.task.create({
-          data: {
-            ...rowData,
-            // Subtasks carry no complexity of their own — leave the column default.
-            ...(r.wbsLevel === 'SUBTASK' ? {} : { complexity: rowComplexity }),
-            projectId,
-            assigneeId,
-            taskTypeMasterId: taskTypeMasterId ?? undefined,
-            ...this.dailyEffortFields(r.data.plannedHours, r.data.plannedStart, r.data.plannedEnd, holidayDates),
-            uploadBatchId: batch.id,
-            ...(skillIds.length ? { skills: { create: skillIds.map((skillId) => ({ skillId })) } } : {}),
-          },
-          select: { id: true, title: true },
-        });
-        titleToId.set(task.title, task.id);
-        created.push({ id: task.id, rowNum: r.rowNum, wbsLevel: r.wbsLevel, parentTitle: r.parentTitle });
-        importedTasksByAssignee.set(assigneeId, [
-          ...(importedTasksByAssignee.get(assigneeId) ?? []),
-          task.id,
-        ]);
-        imported++;
-      }
-
-      // Link parents by title (within-file rows take precedence, then existing tasks).
-      for (const c of created) {
-        if (!c.parentTitle) continue;
-        const parentId = titleToId.get(c.parentTitle);
-        if (!parentId || parentId === c.id) {
-          errors.push({ row: c.rowNum, message: `Parent "${c.parentTitle}" not found — left at root` });
-          continue;
-        }
-        const parentLevel = titleToLevel.get(c.parentTitle);
-        // Nothing may nest under a SUBTASK.
-        if (parentLevel === 'SUBTASK') {
-          errors.push({ row: c.rowNum, message: `Parent "${c.parentTitle}" is a SUBTASK — cannot nest under it; left at root` });
-          continue;
-        }
-        // A SUBTASK's parent must be a TASK.
-        if (c.wbsLevel === 'SUBTASK' && parentLevel !== 'TASK') {
-          errors.push({ row: c.rowNum, message: `A SUBTASK's parent must be a TASK (parent "${c.parentTitle}" is ${parentLevel || 'unspecified'}); left at root` });
-          continue;
-        }
-        await tx.task.update({ where: { id: c.id }, data: { parentId } });
-      }
-
-      await tx.taskUploadBatch.update({
-        where: { id: batch.id },
-        data: { importedCount: imported, skippedCount: skipped, errorCount: errors.length, errors },
-      });
-    });
-
-    await this.prisma.auditLog.create({
-      data: {
-        action: 'IMPORT',
-        module: 'TASKS',
-        entityId: projectId,
-        userId: user.id,
-        after: { imported, skipped, errorCount: errors.length } as any,
-      },
-    }).catch(() => {});
-
-    for (const [assigneeId, taskIds] of importedTasksByAssignee) {
-      await this.notifyAssignees(taskIds, [assigneeId], user.id);
-    }
-
-    return { imported, skipped, errors };
-  }
-
-  /** Paginated WBS upload history for a project, newest first — powers the undo UI. */
-  async getWbsUploadHistory(projectId: string, query: QueryTaskUploadHistoryDto) {
-    const { page = 1, limit = 10 } = query;
-    const skip = (page - 1) * limit;
-
-    const [data, total] = await this.prisma.$transaction([
-      this.prisma.taskUploadBatch.findMany({
-        where: { projectId },
-        orderBy: { createdAt: 'desc' },
-        skip,
-        take: limit,
-        select: {
-          id: true,
-          fileName: true,
-          importedCount: true,
-          skippedCount: true,
-          errorCount: true,
-          status: true,
-          createdAt: true,
-          rolledBackAt: true,
-          uploadedBy: { select: { firstName: true, lastName: true, email: true } },
-        },
-      }),
-      this.prisma.taskUploadBatch.count({ where: { projectId } }),
-    ]);
-
-    return { data, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } };
-  }
-
-  /** Row-level errors for one WBS upload batch (fetched on demand from the History grid). */
-  async getWbsUploadErrors(batchId: string) {
-    const batch = await this.prisma.taskUploadBatch.findUnique({
-      where: { id: batchId },
-      select: { errors: true },
-    });
-    if (!batch) throw new NotFoundException('WBS upload not found');
-    return { batchId, errors: (batch.errors as { row: number; message: string }[] | null) ?? [] };
-  }
-
-  /**
-   * Undo a WBS upload: delete ONLY the tasks this batch created (untagged/manual
-   * tasks are never touched). Blocked outright if any of those tasks already have
-   * logged timesheet hours — deleting would otherwise silently null out `taskId`
-   * on those entries (the FK is ON DELETE SET NULL) and orphan real logged time.
-   */
-  async undoWbsUpload(batchId: string, user: { id: string; role: string }) {
-    if (!['ADMIN', 'PM', 'TL'].includes(user.role)) {
-      throw new ForbiddenException('Only PMs, TLs, and Admins can undo a WBS import');
-    }
-
-    const batch = await this.prisma.taskUploadBatch.findUnique({ where: { id: batchId } });
-    if (!batch) throw new NotFoundException('Upload not found');
-    if (batch.status === 'ROLLED_BACK') {
-      throw new BadRequestException('This upload has already been undone');
-    }
-
-    const tasks = await this.prisma.task.findMany({
-      where: { uploadBatchId: batchId },
-      select: { id: true, title: true },
-    });
-    const taskIds = tasks.map((t) => t.id);
-
-    const entries = await this.prisma.timesheetEntry.findMany({
-      where: { taskId: { in: taskIds } },
-      select: {
-        taskId: true,
-        hours: true,
-        timesheet: {
-          select: {
-            user: { select: { firstName: true, lastName: true, email: true } },
-            freelancer: { select: { fullName: true } },
-          },
-        },
-      },
-    });
-
-    if (entries.length > 0) {
-      const titleById = new Map(tasks.map((t) => [t.id, t.title]));
-      const totals = new Map<string, { taskTitle: string; personName: string; totalHours: number }>();
-      for (const e of entries) {
-        const personName = e.timesheet.user
-          ? `${e.timesheet.user.firstName ?? ''} ${e.timesheet.user.lastName ?? ''}`.trim() || e.timesheet.user.email
-          : e.timesheet.freelancer?.fullName ?? 'Unknown';
-        const taskTitle = titleById.get(e.taskId!) ?? 'Unknown task';
-        const key = `${e.taskId}::${personName}`;
-        const existing = totals.get(key);
-        totals.set(key, { taskTitle, personName, totalHours: (existing?.totalHours ?? 0) + e.hours });
-      }
-      throw new BadRequestException({
-        message: 'Cannot undo — time has already been logged against these tasks',
-        blockers: [...totals.values()],
-      });
-    }
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.task.deleteMany({ where: { uploadBatchId: batchId } });
-      await tx.taskUploadBatch.update({
-        where: { id: batchId },
-        data: { status: 'ROLLED_BACK', rolledBackAt: new Date() },
-      });
-    });
-
-    return { deletedTasks: taskIds.length };
-  }
-
-  /**
-   * Build a styled .xlsx template for the global Task Board bulk upload. Mirrors
-   * the "Create Task" modal: Title, Description, Start/End dates, Planned
-   * Start/End dates, Project, Priority, Status, Task Type, Assignees, Estimated
-   * Effort. Project / Priority / Status / Task Type get in-cell dropdowns whose
-   * values are pulled live from the DB (a hidden "Lists" sheet). Also emits an
-   * "Instructions" sheet documenting every column.
-   */
-  async generateTaskTemplate(): Promise<Buffer> {
-    const [projects, taskTypes, allocations] = await Promise.all([
-      this.prisma.project.findMany({ select: { id: true, name: true, projectCode: true }, orderBy: { name: 'asc' } }),
-      this.prisma.taskTypeMaster.findMany({ where: { isActive: true }, select: { name: true }, orderBy: { name: 'asc' } }),
-      // Project membership = allocations (mirrors the Create Task modal, which only
-      // lets you assign users allocated to the chosen project). Drives the cascading
-      // Assignees dropdown so it shows only that project's allocated users.
-      this.prisma.allocation.findMany({
-        where: { userId: { not: null }, user: { isActive: true } },
-        select: {
-          projectId: true,
-          user: { select: { firstName: true, lastName: true, email: true } },
-        },
-      }),
-    ]);
-    // Project names are NOT unique in the DB. Where a name is shared by more than
-    // one project, disambiguate the dropdown value with a suffix — the project
-    // code when present, else a short id — e.g. "Process Dashboard [PRJ-001]".
-    // The importer parses this suffix back to the exact project (see bulkUploadTasks).
-    const nameCounts = new Map<string, number>();
-    projects.forEach((p) => {
-      const k = (p.name ?? '').trim().toLowerCase();
-      nameCounts.set(k, (nameCounts.get(k) ?? 0) + 1);
-    });
-    const projectDisplay = (p: { id: string; name: string; projectCode: string | null }) => {
-      const isDup = (nameCounts.get((p.name ?? '').trim().toLowerCase()) ?? 0) > 1;
-      if (!isDup) return p.name;
-      const suffix = p.projectCode?.trim() || p.id.slice(0, 8);
-      return `${p.name} [${suffix}]`;
-    };
-    const projectNames = projects.map(projectDisplay).filter(Boolean);
-    const taskTypeNames = taskTypes.map((t) => t.name).filter(Boolean);
-
-    // Display an assignee as "First Last <email>" (falls back to just the email
-    // when the user has no name). The importer parses the email back out.
-    const assigneeDisplay = (u: { firstName: string | null; lastName: string | null; email: string }) => {
-      const name = `${u.firstName ?? ''} ${u.lastName ?? ''}`.trim();
-      return name ? `${name} <${u.email}>` : u.email;
-    };
-    // projectId → sorted, de-duplicated list of "Name <email>" for its allocated users.
-    const membersByProject = new Map<string, string[]>();
-    allocations.forEach((a) => {
-      if (!a.user) return;
-      const list = membersByProject.get(a.projectId) ?? [];
-      const label = assigneeDisplay(a.user);
-      if (!list.includes(label)) list.push(label);
-      membersByProject.set(a.projectId, list);
-    });
-    membersByProject.forEach((list) => list.sort((x, y) => x.localeCompare(y)));
-    // One matrix column per project (same order as projectNames), header = the
-    // exact Project dropdown value, members listed beneath — feeds the cascading
-    // Assignees dropdown via OFFSET/MATCH on the row's chosen Project.
-    const projectMemberColumns = projects.map((p) => ({
-      header: projectDisplay(p) ?? '',
-      members: membersByProject.get(p.id) ?? [],
-    }));
-
-    const BRAND = 'FF1F3A5F';
-    const BRAND_DARK = 'FF14243B';
-    const BASE_FONT = { name: 'Calibri', size: 11 } as const;
-
-    const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Newel Planner';
-
-    // ── Main "Tasks" sheet ───────────────────────────────────────────────
-    const sheet = workbook.addWorksheet('Tasks', {
-      views: [{ state: 'frozen', ySplit: 1 }],
-    });
-    sheet.columns = TASK_COLUMNS.map((c) => ({
-      header: c.header + (c.required ? ' *' : ''),
-      key: c.key,
-      width: Math.max(c.header.length + 5, 18),
-      style: { font: { ...BASE_FONT } },
-    }));
-
-    // Styled header row.
-    const headerRow = sheet.getRow(1);
-    headerRow.height = 26;
-    headerRow.eachCell((cell) => {
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: BRAND } };
-      cell.font = { ...BASE_FONT, bold: true, color: { argb: 'FFFFFFFF' } };
-      cell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-      cell.border = { bottom: { style: 'thin', color: { argb: BRAND_DARK } } };
-    });
-
-    // Date + number formats.
-    ['startdate', 'enddate', 'plannedstart', 'plannedend'].forEach((k) => {
-      sheet.getColumn(k).numFmt = 'yyyy-mm-dd';
-    });
-    sheet.getColumn('effort').numFmt = '0.##';
-
-    // A single pre-filled example row (row 2 of the Tasks sheet). Pick a project
-    // that actually has allocated members so the Project + Assignees example is
-    // internally consistent; fall back to the first project / a placeholder.
-    const exampleColumn = projectMemberColumns.find((c) => c.members.length);
-    const exampleValues: Record<string, string> = {
-      Title: 'Login feature',
-      Description: 'Build the login experience',
-      'Start Date': '2026-07-15',
-      'End Date': '2026-07-30',
-      'Planned Start Date': '2026-07-15',
-      'Planned End Date': '2026-07-28',
-      Project: exampleColumn?.header || projectNames[0] || 'Customer Portal v2',
-      Priority: 'High',
-      Status: 'Backlog',
-      'Task Type': taskTypeNames[0] ?? '(any active task type)',
-      Assignees: exampleColumn?.members[0] || 'Jane Doe <jane@example.com>',
-      'Estimated Effort (Hours)': '40',
-    };
-    // Pre-fill row 2 with the example so the user has a ready-made format to copy.
-    const exampleRow = sheet.getRow(2);
-    TASK_COLUMNS.forEach((c, i) => {
-      exampleRow.getCell(i + 1).value = exampleValues[c.header] ?? '';
-    });
-
-    // ── Hidden "Lists" sheet feeding the dropdowns ───────────────────────
-    const lists = workbook.addWorksheet('Lists', { state: 'hidden' });
-    const listCols = [
-      { title: 'Projects', values: projectNames },
-      { title: 'Task Types', values: taskTypeNames },
-      { title: 'Priorities', values: TASK_PRIORITIES },
-      { title: 'Statuses', values: TASK_STATUSES },
-    ];
-    listCols.forEach((lc, i) => {
-      const col = lists.getColumn(i + 1);
-      col.width = 28;
-      lists.getCell(1, i + 1).value = lc.title;
-      lc.values.forEach((v, r) => (lists.getCell(r + 2, i + 1).value = v));
-    });
-
-    // Project → allocated-members matrix. One column per project starting at
-    // MATRIX_START_COL; members ("Name <email>") listed from row 2 down. Each
-    // project's member range is registered as a named range (pm_1, pm_2, …) so the
-    // Assignees dropdown can resolve the row's chosen Project to its members via
-    // INDIRECT — the dependent-dropdown technique that works in both Excel and WPS.
-    const MATRIX_START_COL = listCols.length + 2; // leave a spacer column
-    projectMemberColumns.forEach((pc, i) => {
-      const colNum = MATRIX_START_COL + i;
-      const col = lists.getColumn(colNum);
-      col.width = 34;
-      lists.getCell(1, colNum).value = pc.header;
-      pc.members.forEach((m, r) => (lists.getCell(r + 2, colNum).value = m));
-      const letter = lists.getColumn(colNum).letter;
-      // Range covers exactly the member rows (2 .. 1+count) so there are no
-      // trailing blanks. Member-less projects point at a single empty cell.
-      const lastRow = pc.members.length > 0 ? pc.members.length + 1 : 2;
-      workbook.definedNames.add(`Lists!$${letter}$2:$${letter}$${lastRow}`, `pm_${i + 1}`);
-    });
-
-    // Attach list validations to rows 2..1000 of the given column.
-    const colLetter = (key: string) => {
-      const idx = TASK_COLUMNS.findIndex((c) => c.key === key) + 1;
-      return sheet.getColumn(idx).letter;
-    };
-    const listRange = (listColIdx: number, count: number) => {
-      const letter = lists.getColumn(listColIdx).letter;
-      const last = Math.max(count + 1, 2);
-      return `Lists!$${letter}$2:$${letter}$${last}`;
-    };
-    const addDropdown = (key: string, listColIdx: number, count: number) => {
-      const letter = colLetter(key);
-      for (let r = 2; r <= 1000; r++) {
-        sheet.getCell(`${letter}${r}`).dataValidation = {
-          type: 'list',
-          allowBlank: true,
-          formulae: [listRange(listColIdx, count)],
-          showErrorMessage: true,
-          errorStyle: 'warning',
-          errorTitle: 'Value not in list',
-          error: 'Pick a value from the dropdown. Other values may be rejected on import.',
-        };
-      }
-    };
-    addDropdown('project', 1, projectNames.length);
-    addDropdown('tasktype', 2, taskTypeNames.length);
-    addDropdown('priority', 3, TASK_PRIORITIES.length);
-    addDropdown('status', 4, TASK_STATUSES.length);
-    // Assignees is a CASCADING dropdown: its options are scoped to the users
-    // allocated to the Project chosen in the same row (mirrors the Create Task
-    // modal). It's a single-value picker — for multiple people, type a
-    // comma-separated list of the "Name <email>" entries. The list formula finds
-    // the row's Project position in the Projects list (Lists column A) and resolves
-    // the matching named range (pm_1, pm_2, …) via INDIRECT. Unallocated/unknown
-    // picks are skipped with a warning on import.
-    if (projectMemberColumns.length) {
-      const projLetter = colLetter('project');
-      const asgLetter = colLetter('assignees');
-      const projListLast = projectNames.length + 1; // Lists!A2:A<last>
-      for (let r = 2; r <= 1000; r++) {
-        const idx = `MATCH($${projLetter}${r},Lists!$A$2:$A$${projListLast},0)`;
-        const formula = `INDIRECT("pm_"&${idx})`;
-        sheet.getCell(`${asgLetter}${r}`).dataValidation = {
-          type: 'list',
-          allowBlank: true,
-          formulae: [formula],
-          showErrorMessage: true,
-          errorStyle: 'warning',
-          errorTitle: 'Value not in list',
-          error: 'Pick an assignee from the dropdown after choosing a Project. Others may be skipped on import.',
-        };
-      }
-    }
-
-    // Date columns: Excel can't show a true calendar popup in a plain .xlsx, but a
-    // date-type validation enforces real dates and shows a helper tooltip on click.
-    const addDateValidation = (key: string) => {
-      const letter = colLetter(key);
-      for (let r = 2; r <= 1000; r++) {
-        sheet.getCell(`${letter}${r}`).dataValidation = {
-          type: 'date',
-          operator: 'greaterThanOrEqual',
-          allowBlank: true,
-          formulae: [new Date(2000, 0, 1)],
-          showInputMessage: true,
-          promptTitle: 'Enter a date',
-          prompt: 'Type a date in YYYY-MM-DD format (e.g. 2026-07-15).',
-          showErrorMessage: true,
-          errorStyle: 'warning',
-          errorTitle: 'Invalid date',
-          error: 'Please enter a valid date in YYYY-MM-DD format.',
-        };
-      }
-    };
-    ['startdate', 'enddate', 'plannedstart', 'plannedend'].forEach(addDateValidation);
-
-    return Buffer.from(await workbook.xlsx.writeBuffer());
-  }
-
-  /**
-   * Parse an uploaded .xlsx/.csv of tasks (Task Board bulk upload) and create
-   * them across projects. Validates per row and returns { imported, skipped,
-   * errors } so the caller can show a row-by-row report. Valid rows import even
-   * when others fail; unknown/unallocated assignee emails are dropped with a
-   * warning rather than failing the whole row.
-   */
-  async bulkUploadTasks(
-    file: Express.Multer.File,
-    user: { id: string; role: string },
-  ): Promise<{ batchId?: string; imported: number; skipped: number; errors: { row: number; message: string }[] }> {
-    if (!['ADMIN', 'PM', 'TL'].includes(user.role)) {
-      throw new ForbiddenException('Only PMs, TLs, and Admins can import tasks');
-    }
-
-    // ── Parse the workbook (.csv via stream, .xlsx via buffer load) ──────────
-    const workbook = new ExcelJS.Workbook();
-    try {
-      if (file.originalname.toLowerCase().endsWith('.csv')) {
-        const stream = new Readable();
-        stream.push(file.buffer);
-        stream.push(null);
-        await workbook.csv.read(stream);
-      } else {
-        await (workbook.xlsx as any).load(file.buffer);
-      }
-    } catch {
-      throw new BadRequestException('Could not parse file. Please upload a valid .xlsx or .csv file.');
-    }
-
-    const worksheet = workbook.getWorksheet('Tasks') ?? workbook.worksheets[0];
-    if (!worksheet) throw new BadRequestException('File contains no worksheets.');
-
-    // ── Map headers → column index (case-insensitive, ignores non-alphanumerics) ──
-    const normalise = (s: unknown) => (s ?? '').toString().toLowerCase().replace(/[^a-z0-9]/g, '');
-    // Also match the trailing " *" markers on required headers.
-    const headerAliases: Record<string, string> = {
-      estimatedeffort: 'effort', estimatedefforthours: 'effort', effort: 'effort', efforthours: 'effort',
-      plannedstartdate: 'plannedstart', plannedenddate: 'plannedend',
-      startdate: 'startdate', enddate: 'enddate',
-    };
-    const headerRow = worksheet.getRow(1).values as any[];
-    const colIndex: Record<string, number> = {};
-    headerRow.forEach((h, i) => {
-      if (!h) return;
-      const key = normalise(h);
-      colIndex[headerAliases[key] ?? key] = i;
-    });
-    if (colIndex['title'] === undefined) throw new BadRequestException('Missing required column "Title".');
-    if (colIndex['project'] === undefined) throw new BadRequestException('Missing required column "Project".');
-
-    const cell = (row: ExcelJS.Row, key: string): string => {
-      const idx = colIndex[key];
-      if (idx === undefined) return '';
-      const v = row.getCell(idx).value as any;
-      if (v == null) return '';
-      if (v instanceof Date) return v.toISOString().substring(0, 10);
-      if (typeof v === 'object' && 'text' in v) return String(v.text).trim();
-      if (typeof v === 'object' && 'result' in v) return String((v as any).result).trim();
-      return String(v).trim();
-    };
-
-    // ── Pre-load reference data (one query each) ─────────────────────────────
-    const [projects, taskTypes] = await Promise.all([
-      this.prisma.project.findMany({ select: { id: true, name: true, projectCode: true } }),
-      this.prisma.taskTypeMaster.findMany({ where: { isActive: true }, select: { id: true, name: true } }),
-    ]);
-    // Names aren't unique, so map each name → all matching project ids (to detect
-    // ambiguity), plus lookups by project code and id-prefix for the disambiguated
-    // "Name [CODE]" / "Name [id]" form the template emits for duplicated names.
-    const projectIdsByName = new Map<string, string[]>();
-    const projectByCode = new Map<string, string>();
-    projects.forEach((p) => {
-      const key = norm(p.name);
-      const list = projectIdsByName.get(key) ?? [];
-      list.push(p.id);
-      projectIdsByName.set(key, list);
-      if (p.projectCode) projectByCode.set(norm(p.projectCode), p.id);
-    });
-    // Resolve a Project cell to a single id. Returns { id } or { error }.
-    const resolveProject = (raw: string): { id?: string; error?: string } => {
-      const bracket = raw.match(/^(.*?)\s*\[([^\]]+)\]\s*$/);
-      if (bracket) {
-        const suffix = bracket[2].trim();
-        const byCode = projectByCode.get(norm(suffix));
-        if (byCode) return { id: byCode };
-        const byId = projects.find((p) => p.id.toLowerCase().startsWith(suffix.toLowerCase()));
-        if (byId) return { id: byId.id };
-        return { error: `Project "${raw}" not found` };
-      }
-      const ids = projectIdsByName.get(norm(raw)) ?? [];
-      if (ids.length === 0) return { error: `Project "${raw}" not found` };
-      if (ids.length > 1) {
-        return {
-          error: `Project name "${raw}" is ambiguous — ${ids.length} projects share this name. Re-download the template and pick the entry with the code in brackets (e.g. "${raw} [CODE]").`,
-        };
-      }
-      return { id: ids[0] };
-    };
-    const taskTypeByName = new Map<string, string>();
-    taskTypes.forEach((t) => taskTypeByName.set(norm(t.name), t.id));
-
-    const errors: { row: number; message: string }[] = [];
-    let skipped = 0;
-
-    type ParsedRow = {
-      rowNum: number;
-      projectId: string;
-      emails: string[];
-      data: {
-        title: string;
-        description?: string;
-        status: string;
-        priority: string;
-        taskTypeMasterId?: string;
-        estimatedEffort?: number;
-        startDate: Date;
-        endDate: Date;
-        plannedStart?: Date;
-        plannedEnd?: Date;
-      };
-    };
-    const parsedRows: ParsedRow[] = [];
-    const emailsToResolve = new Set<string>();
-    // Within-file duplicate detection (Title + Project, normalized) — maps the
-    // dedup key to the row it was first seen on. A Map lookup, so this scales
-    // linearly with file size regardless of how many rows the file has.
-    const seenRowKeys = new Map<string, number>();
-
-    // ── Pass A: validate & parse every data row ──────────────────────────────
-    for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum++) {
-      const row = worksheet.getRow(rowNum);
-      const title = cell(row, 'title');
-      const description = cell(row, 'description');
-      const startRaw = cell(row, 'startdate');
-      const endRaw = cell(row, 'enddate');
-      const pStartRaw = cell(row, 'plannedstart');
-      const pEndRaw = cell(row, 'plannedend');
-      const projectRaw = cell(row, 'project');
-      const priorityRaw = cell(row, 'priority');
-      const statusRaw = cell(row, 'status');
-      const taskTypeRaw = cell(row, 'tasktype');
-      const assigneesRaw = cell(row, 'assignees');
-      const effortRaw = cell(row, 'effort');
-
-      // Skip fully blank rows silently.
-      if (![title, description, startRaw, endRaw, pStartRaw, pEndRaw, projectRaw, priorityRaw, statusRaw, taskTypeRaw, assigneesRaw, effortRaw].some((v) => v)) {
-        continue;
-      }
-
-      const rowErrors: string[] = [];
-      if (!title) rowErrors.push('Title is required');
-
-      // Project (required). Handles duplicate names via the "Name [CODE]" suffix.
-      let projectId = '';
-      if (!projectRaw) {
-        rowErrors.push('Project is required');
-      } else {
-        const resolved = resolveProject(projectRaw);
-        if (resolved.error) rowErrors.push(resolved.error);
-        else projectId = resolved.id!;
-      }
-
-      // Priority / Status (map labels → enum; default when blank).
-      let priority = 'MEDIUM';
-      if (priorityRaw) {
-        const mapped = TASK_PRIORITY_MAP[norm(priorityRaw)];
-        if (!mapped) rowErrors.push(`Invalid Priority "${priorityRaw}"`);
-        else priority = mapped;
-      }
-      let status = 'BACKLOG';
-      if (statusRaw) {
-        const mapped = TASK_STATUS_MAP[norm(statusRaw)];
-        if (!mapped) rowErrors.push(`Invalid Status "${statusRaw}"`);
-        else status = mapped;
-      }
-
-      // Task Type (optional).
-      let taskTypeMasterId: string | undefined;
-      if (taskTypeRaw) {
-        const ttId = taskTypeByName.get(norm(taskTypeRaw));
-        if (!ttId) rowErrors.push(`Task Type "${taskTypeRaw}" not found or inactive`);
-        else taskTypeMasterId = ttId;
-      }
-
-      // Dates (Start & End required).
-      const startDate = startRaw ? new Date(startRaw) : undefined;
-      const endDate = endRaw ? new Date(endRaw) : undefined;
-      if (!startRaw) rowErrors.push('Start Date is required');
-      else if (isNaN(startDate!.getTime())) rowErrors.push('Invalid Start Date');
-      if (!endRaw) rowErrors.push('End Date is required');
-      else if (isNaN(endDate!.getTime())) rowErrors.push('Invalid End Date');
-      if (startDate && endDate && !isNaN(startDate.getTime()) && !isNaN(endDate.getTime()) && endDate < startDate) {
-        rowErrors.push('End Date cannot be before Start Date');
-      }
-
-      const plannedStart = pStartRaw ? new Date(pStartRaw) : undefined;
-      const plannedEnd = pEndRaw ? new Date(pEndRaw) : undefined;
-      if (pStartRaw && isNaN(plannedStart!.getTime())) rowErrors.push('Invalid Planned Start Date');
-      if (pEndRaw && isNaN(plannedEnd!.getTime())) rowErrors.push('Invalid Planned End Date');
-      if (plannedStart && plannedEnd && !isNaN(plannedStart.getTime()) && !isNaN(plannedEnd.getTime()) && plannedEnd < plannedStart) {
-        rowErrors.push('Planned End cannot be before Planned Start');
-      }
-
-      // Estimated effort (optional, > 0).
-      let estimatedEffort: number | undefined;
-      if (effortRaw) {
-        estimatedEffort = Number(effortRaw);
-        if (isNaN(estimatedEffort) || estimatedEffort <= 0) rowErrors.push('Estimated Effort must be a number greater than 0');
-      }
-
-      // Accept the template's "Name <email>" dropdown entries as well as plain,
-      // comma-separated emails. Extract the address from each segment.
-      const emails = assigneesRaw
-        ? assigneesRaw
-            .split(',')
-            .map((seg) => {
-              const angle = seg.match(/<([^>]+)>/);
-              if (angle) return angle[1].trim().toLowerCase();
-              const at = seg.match(/[^\s,;<>]+@[^\s,;<>]+/);
-              if (at) return at[0].trim().toLowerCase();
-              return seg.trim().toLowerCase();
-            })
-            .filter(Boolean)
-        : [];
-
-      // Duplicate detection (Title + Project, normalized) — only meaningful once
-      // Title and Project have both resolved cleanly above.
-      if (!rowErrors.length) {
-        const dupKey = `${projectId}::${norm(title)}`;
-        const firstRow = seenRowKeys.get(dupKey);
-        if (firstRow) {
-          rowErrors.push(`Duplicate task — "${title}" already appears in this file at row ${firstRow} for the same project`);
-        } else {
-          seenRowKeys.set(dupKey, rowNum);
-        }
-      }
-
-      if (rowErrors.length) {
-        errors.push({ row: rowNum, message: rowErrors.join('; ') });
-        skipped++;
-        continue;
-      }
-
-      emails.forEach((e) => emailsToResolve.add(e));
-      parsedRows.push({
-        rowNum,
-        projectId,
-        emails,
-        data: {
-          title,
-          description: description || undefined,
-          status,
-          priority,
-          taskTypeMasterId,
-          estimatedEffort,
-          startDate: startDate!,
-          endDate: endDate!,
-          plannedStart,
-          plannedEnd,
-        },
-      });
-    }
-
-    if (!parsedRows.length) return { imported: 0, skipped, errors };
-
-    // ── Cross-database duplicate detection (Title + Project, normalized) ─────
-    // Scoped to only the (project, title) pairs actually present in this file —
-    // never loads a project's full task list — so this stays cheap no matter
-    // how many tasks already exist in a project.
-    const titlesByProject = new Map<string, string[]>();
-    for (const r of parsedRows) {
-      const list = titlesByProject.get(r.projectId) ?? [];
-      list.push(r.data.title);
-      titlesByProject.set(r.projectId, list);
-    }
-    const existingTasks = titlesByProject.size
-      ? await this.prisma.task.findMany({
-          where: {
-            OR: [...titlesByProject.entries()].map(([projectId, titles]) => ({
-              projectId,
-              title: { in: titles, mode: 'insensitive' as const },
-            })),
-          },
-          select: { projectId: true, title: true },
-        })
-      : [];
-    if (existingTasks.length) {
-      const existingKeys = new Set(existingTasks.map((t) => `${t.projectId}::${norm(t.title)}`));
-      for (let i = parsedRows.length - 1; i >= 0; i--) {
-        const r = parsedRows[i];
-        if (existingKeys.has(`${r.projectId}::${norm(r.data.title)}`)) {
-          errors.push({ row: r.rowNum, message: `Duplicate task — a task titled "${r.data.title}" already exists in this project` });
-          skipped++;
-          parsedRows.splice(i, 1);
-        }
-      }
-    }
-    if (!parsedRows.length) return { imported: 0, skipped, errors };
-
-    // ── Resolve assignee emails → ids, then which are allocated per project ──
-    const userByEmail = new Map<string, string>();
-    if (emailsToResolve.size) {
-      const found = await this.prisma.user.findMany({
-        where: { email: { in: [...emailsToResolve], mode: 'insensitive' }, isActive: true },
-        select: { id: true, email: true },
-      });
-      found.forEach((u) => userByEmail.set(u.email.toLowerCase(), u.id));
-    }
-    // Allocation lookup keyed by `${projectId}:${userId}`.
-    const allocatedPairs = new Set<string>();
-    const userIds = [...new Set([...userByEmail.values()])];
-    const projectIds = [...new Set(parsedRows.map((r) => r.projectId))];
-    if (userIds.length && projectIds.length) {
-      const allocations = await this.prisma.allocation.findMany({
-        where: { projectId: { in: projectIds }, userId: { in: userIds } },
-        select: { projectId: true, userId: true },
-      });
-      allocations.forEach((a) => allocatedPairs.add(`${a.projectId}:${a.userId}`));
-    }
-
-    // One holiday fetch per file — covers every row's effort window.
-    const holidayDates = await this.loadHolidayDatesForWindows(
-      parsedRows.map((r) => ({
-        start: r.data.startDate ?? r.data.plannedStart,
-        end: r.data.endDate ?? r.data.plannedEnd,
-      })),
-    );
-
-    // ── Pass B: create tasks inside a transaction ────────────────────────────
-    let imported = 0;
-    // Collected inside the transaction, notified after it commits: one digest per
-    // assignee rather than one mail per imported row.
-    const importedTasksByAssignee = new Map<string, string[]>();
-    let batchId: string | undefined;
-    await this.prisma.$transaction(async (tx) => {
-      // Tag every task this upload creates so a later "undo" can delete ONLY
-      // these tasks — never manual/pre-existing ones (mirrors TaskUploadBatch).
-      const batch = await tx.taskBulkUploadBatch.create({
-        data: { uploadedById: user.id, fileName: file.originalname },
-      });
-      batchId = batch.id;
-
-      for (const r of parsedRows) {
-        const validAssigneeIds: string[] = [];
-        for (const email of r.emails) {
-          const uid = userByEmail.get(email);
-          if (!uid) {
-            errors.push({ row: r.rowNum, message: `Assignee "${email}" not found — skipped` });
-            continue;
-          }
-          if (!allocatedPairs.has(`${r.projectId}:${uid}`)) {
-            errors.push({ row: r.rowNum, message: `Assignee "${email}" is not allocated to this project — skipped` });
-            continue;
-          }
-          if (!validAssigneeIds.includes(uid)) validAssigneeIds.push(uid);
-        }
-
-        const createdTask = await tx.task.create({
-          data: {
-            ...r.data,
-            projectId: r.projectId,
-            createdById: user.id,
-            assigneeId: validAssigneeIds[0],
-            ...this.dailyEffortFields(r.data.estimatedEffort, r.data.startDate ?? r.data.plannedStart, r.data.endDate ?? r.data.plannedEnd, holidayDates),
-            bulkUploadBatchId: batch.id,
-            ...(validAssigneeIds.length
-              ? { taskAssignees: { create: validAssigneeIds.map((userId) => ({ userId })) } }
-              : {}),
-          },
-          select: { id: true },
-        });
-        for (const assigneeId of validAssigneeIds) {
-          importedTasksByAssignee.set(assigneeId, [
-            ...(importedTasksByAssignee.get(assigneeId) ?? []),
-            createdTask.id,
-          ]);
-        }
-        imported++;
-      }
-
-      await tx.taskBulkUploadBatch.update({
-        where: { id: batch.id },
-        data: { importedCount: imported, skippedCount: skipped, errorCount: errors.length, errors },
-      });
-    });
-
-    await this.prisma.auditLog.create({
-      data: {
-        action: 'IMPORT',
-        module: 'TASKS',
-        entityId: null,
-        userId: user.id,
-        after: { imported, skipped, errorCount: errors.length } as any,
-      },
-    }).catch(() => {});
-
-    for (const [assigneeId, taskIds] of importedTasksByAssignee) {
-      await this.notifyAssignees(taskIds, [assigneeId], user.id);
-    }
-
-    return { batchId, imported, skipped, errors };
-  }
-
-  /** Paginated Task Board bulk-upload history, newest first — powers the View History tab. */
-  async getBulkUploadHistory(query: QueryTaskBulkUploadHistoryDto) {
-    const { page = 1, pageSize = 10 } = query;
-
-    const [data, total] = await this.prisma.$transaction([
-      this.prisma.taskBulkUploadBatch.findMany({
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        select: {
-          id: true,
-          fileName: true,
-          importedCount: true,
-          skippedCount: true,
-          errorCount: true,
-          status: true,
-          createdAt: true,
-          rolledBackAt: true,
-          uploadedBy: { select: { firstName: true, lastName: true, email: true } },
-        },
-      }),
-      this.prisma.taskBulkUploadBatch.count(),
-    ]);
-
-    return { data, total, page, pageSize };
-  }
-
-  /** Row-level errors for one Task Board bulk-upload batch (fetched on demand from the History grid). */
-  async getBulkUploadErrors(batchId: string) {
-    const batch = await this.prisma.taskBulkUploadBatch.findUnique({
-      where: { id: batchId },
-      select: { errors: true },
-    });
-    if (!batch) throw new NotFoundException('Bulk upload not found');
-    return { batchId, errors: (batch.errors as { row: number; message: string }[] | null) ?? [] };
-  }
-
-  /**
-   * Undo a Task Board bulk upload: delete ONLY the tasks this batch created
-   * (untagged/manual tasks are never touched). Blocked outright if any of those
-   * tasks already have logged timesheet hours — deleting would otherwise silently
-   * null out `taskId` on those entries (the FK is ON DELETE SET NULL) and orphan
-   * real logged time.
-   */
-  async undoBulkUpload(batchId: string, user: { id: string; role: string }) {
-    if (!['ADMIN', 'PM', 'TL'].includes(user.role)) {
-      throw new ForbiddenException('Only PMs, TLs, and Admins can undo a bulk import');
-    }
-
-    const batch = await this.prisma.taskBulkUploadBatch.findUnique({ where: { id: batchId } });
-    if (!batch) throw new NotFoundException('Upload not found');
-    if (batch.status === 'ROLLED_BACK') {
-      throw new BadRequestException('This upload has already been undone');
-    }
-
-    const tasks = await this.prisma.task.findMany({
-      where: { bulkUploadBatchId: batchId },
-      select: { id: true, title: true },
-    });
-    const taskIds = tasks.map((t) => t.id);
-
-    const entries = await this.prisma.timesheetEntry.findMany({
-      where: { taskId: { in: taskIds } },
-      select: {
-        taskId: true,
-        hours: true,
-        timesheet: {
-          select: {
-            user: { select: { firstName: true, lastName: true, email: true } },
-            freelancer: { select: { fullName: true } },
-          },
-        },
-      },
-    });
-
-    if (entries.length > 0) {
-      const titleById = new Map(tasks.map((t) => [t.id, t.title]));
-      const totals = new Map<string, { taskTitle: string; personName: string; totalHours: number }>();
-      for (const e of entries) {
-        const personName = e.timesheet.user
-          ? `${e.timesheet.user.firstName ?? ''} ${e.timesheet.user.lastName ?? ''}`.trim() || e.timesheet.user.email
-          : e.timesheet.freelancer?.fullName ?? 'Unknown';
-        const taskTitle = titleById.get(e.taskId!) ?? 'Unknown task';
-        const key = `${e.taskId}::${personName}`;
-        const existing = totals.get(key);
-        totals.set(key, { taskTitle, personName, totalHours: (existing?.totalHours ?? 0) + e.hours });
-      }
-      throw new BadRequestException({
-        message: 'Cannot undo — time has already been logged against these tasks',
-        blockers: [...totals.values()],
-      });
-    }
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.task.deleteMany({ where: { bulkUploadBatchId: batchId } });
-      await tx.taskBulkUploadBatch.update({
-        where: { id: batchId },
-        data: { status: 'ROLLED_BACK', rolledBackAt: new Date() },
-      });
-    });
-
-    return { deletedTasks: taskIds.length };
-  }
+  // WBS / bulk Excel import, templates and export were removed from this service
+  // (finding S-02): no route used them. They remain in the backend.
 
   async create(createTaskDto: CreateTaskDto, user: { id: string; role: string }) {
     if (!['ADMIN', 'PM', 'TL'].includes(user.role)) {
@@ -1814,6 +469,98 @@ export class TasksService {
     );
   }
 
+  /** Tasks a non-admin user is personally involved in. */
+  private ownTaskConditions(userId: string): any[] {
+    return [
+      { createdById: userId },
+      { assigneeId: userId },
+      { taskAssignees: { some: { userId } } },
+      { subTasks: { some: { assigneeId: userId } } },
+      { subTasks: { some: { taskAssignees: { some: { userId } } } } },
+    ];
+  }
+
+  /** Where-clause for the tasks a user may see (used to authorise parentId listings). */
+  private taskVisibilityWhere(user: { id: string; role: string }): any {
+    if (user.role === 'ADMIN') return {};
+    const own = this.ownTaskConditions(user.id);
+    if (['PM', 'TL'].includes(user.role)) {
+      return { OR: [...own, { project: projectAccessWhere(user) }] };
+    }
+    return { OR: own };
+  }
+
+  /**
+   * Who may change or delete a task (finding F-02): an admin, the PM of the task's
+   * project, the task creator, or — for updates only — one of its assignees.
+   */
+  private async assertCanModifyTask(
+    id: string,
+    actor: { id: string; role: string } | undefined,
+    action: 'update' | 'delete',
+  ) {
+    if (!actor?.id) throw new ForbiddenException('You cannot modify this task');
+
+    const task = await this.prisma.task.findUnique({
+      where: { id },
+      select: {
+        createdById: true,
+        assigneeId: true,
+        project: { select: { pmId: true } },
+        taskAssignees: { select: { userId: true } },
+      },
+    });
+    if (!task) throw new NotFoundException(`Task with ID ${id} not found`);
+    if (actor.role === 'ADMIN') return;
+
+    const isPm = task.project?.pmId === actor.id;
+    const isCreator = task.createdById === actor.id;
+    const isAssignee =
+      task.assigneeId === actor.id || task.taskAssignees.some((ta) => ta.userId === actor.id);
+
+    const allowed = action === 'delete' ? isPm || isCreator : isPm || isCreator || isAssignee;
+    if (!allowed) {
+      throw new ForbiddenException(
+        action === 'delete'
+          ? 'Only the task creator, the project PM or an admin can delete this task'
+          : 'You can only update tasks you created, are assigned to or manage',
+      );
+    }
+  }
+
+  /**
+   * projectId / parentId changes (finding F-02): a task may only move into a project the
+   * caller is involved in, and only under a parent task of that same project.
+   */
+  private async assertHierarchyChangeAllowed(
+    id: string,
+    oldTask: { projectId: string; parentId: string | null },
+    dto: { projectId?: string; parentId?: string | null },
+    actor: { id: string; role: string },
+  ) {
+    const targetProjectId = dto.projectId ?? oldTask.projectId;
+
+    if (dto.projectId !== undefined && dto.projectId !== oldTask.projectId) {
+      const project = await this.prisma.project.findFirst({
+        where: { id: dto.projectId, ...(projectAccessWhere(actor) ?? {}) },
+        select: { id: true },
+      });
+      if (!project) throw new ForbiddenException('You cannot move a task into that project');
+    }
+
+    if (dto.parentId !== undefined && dto.parentId !== null && dto.parentId !== oldTask.parentId) {
+      if (dto.parentId === id) throw new BadRequestException('A task cannot be its own parent');
+      const parent = await this.prisma.task.findUnique({
+        where: { id: dto.parentId },
+        select: { projectId: true },
+      });
+      if (!parent) throw new NotFoundException('Parent task not found');
+      if (parent.projectId !== targetProjectId) {
+        throw new BadRequestException('The parent task must belong to the same project');
+      }
+    }
+  }
+
   /**
    * Shared scoping for the task list — used by both the board fetch and the
    * Excel export, so an export can never surface a task the board wouldn't
@@ -1839,21 +586,34 @@ export class TasksService {
       parentId: parentId || undefined,
     };
 
+    // Scoping applies to every query, including parentId (finding F-02).
     if (user.role === 'ADMIN') {
       // ADMIN sees everything — no additional filtering needed.
-    } else if (['PM', 'TL'].includes(user.role) && !parentId) {
-      // PM / TL: when no specific project is selected, scope tasks to only
-      // projects they are involved in (PM of, creator of, or allocated to).
-      // When a specific projectId is provided, the existing filter applies.
-      if (!projectId) {
+      return where;
+    }
+
+    if (parentId) {
+      // Subtasks of a parent: listed in full when the caller can see the parent task.
+      const visibleParent = await this.prisma.task.findFirst({
+        where: { id: parentId, ...this.taskVisibilityWhere(user) },
+        select: { id: true },
+      });
+      return visibleParent ? where : null;
+    }
+
+    if (['PM', 'TL'].includes(user.role)) {
+      // PM / TL: tasks in projects they are involved in (PM of, creator of, or allocated
+      // to). A requested projectId must be one of those projects.
+      const accessibleProject = projectAccessWhere(user);
+      if (projectId) {
+        const allowed = await this.prisma.project.findFirst({
+          where: { id: projectId, ...accessibleProject },
+          select: { id: true },
+        });
+        if (!allowed) return null;
+      } else {
         const userProjects = await this.prisma.project.findMany({
-          where: {
-            OR: [
-              { pmId: user.id },
-              { createdById: user.id },
-              { allocations: { some: { userId: user.id } } },
-            ],
-          },
+          where: accessibleProject,
           select: { id: true },
         });
         const projectIds = userProjects.map((p) => p.id);
@@ -1863,18 +623,12 @@ export class TasksService {
         }
         where.projectId = { in: projectIds };
       }
-    } else if (!parentId) {
+    } else {
       // Regular users (USER, FREELANCER, HR): show tasks they created, tasks
       // they're assigned to (primary or additional assignee), OR parent tasks that
       // have subtasks assigned to them.
       delete where.assigneeId;
-      where.OR = [
-        { createdById: user.id },
-        { assigneeId: user.id },
-        { taskAssignees: { some: { userId: user.id } } },
-        { subTasks: { some: { assigneeId: user.id } } },
-        { subTasks: { some: { taskAssignees: { some: { userId: user.id } } } } },
-      ];
+      where.OR = this.ownTaskConditions(user.id);
     }
 
     return where;
@@ -1897,61 +651,6 @@ export class TasksService {
       },
       orderBy: { createdAt: 'desc' },
     });
-  }
-
-  /** Excel export of the task board — same filters and scoping as `findAll`. */
-  async exportTasks(user: { id: string; role: string }, projectId?: string, milestoneId?: string, assigneeId?: string, status?: string, crId?: string, parentId?: string) {
-    const where = await this.buildTaskListWhere(user, projectId, milestoneId, assigneeId, status, crId, parentId);
-
-    const tasks = where
-      ? await this.prisma.task.findMany({
-          where,
-          include: {
-            project: { select: { name: true, projectCode: true } },
-            assignee: { select: { firstName: true, lastName: true, email: true } },
-            milestone: { select: { name: true } },
-            taskTypeMaster: { select: { name: true } },
-          },
-          orderBy: { createdAt: 'desc' },
-        })
-      : [];
-
-    const displayName = (u: { firstName: string | null; lastName: string | null; email: string } | null) =>
-      u ? (`${u.firstName ?? ''} ${u.lastName ?? ''}`.trim() || u.email) : '';
-
-    const rows = tasks.map((t) => ({
-      title: t.title,
-      project: t.project.projectCode ? `${t.project.name} [${t.project.projectCode}]` : t.project.name,
-      status: t.status,
-      priority: t.priority,
-      assignee: displayName(t.assignee),
-      taskType: t.taskTypeMaster?.name ?? t.taskType ?? '',
-      milestone: t.milestone?.name ?? '',
-      startDate: t.startDate ? t.startDate.toISOString().slice(0, 10) : '',
-      endDate: t.endDate ? t.endDate.toISOString().slice(0, 10) : '',
-      progressPct: t.progressPct,
-      estimatedEffort: t.estimatedEffort ?? '',
-      dailyEffort: t.dailyEffort ?? '',
-      actualEffort: t.actualEffort,
-    }));
-
-    const columns = [
-      { header: 'Title', key: 'title' },
-      { header: 'Project', key: 'project' },
-      { header: 'Status', key: 'status' },
-      { header: 'Priority', key: 'priority' },
-      { header: 'Assignee', key: 'assignee' },
-      { header: 'Task Type', key: 'taskType' },
-      { header: 'Milestone', key: 'milestone' },
-      { header: 'Start Date', key: 'startDate' },
-      { header: 'End Date', key: 'endDate' },
-      { header: 'Progress %', key: 'progressPct' },
-      { header: 'Estimated Effort (hrs)', key: 'estimatedEffort' },
-      { header: 'Daily Effort (hrs/day)', key: 'dailyEffort' },
-      { header: 'Actual Effort (hrs)', key: 'actualEffort' },
-    ];
-
-    return this.exportService.toExcel('Tasks', columns, rows);
   }
 
   async findAllForPmTl(user: { id: string; role: string }, projectId?: string) {
@@ -2032,9 +731,11 @@ export class TasksService {
   }
 
   async update(id: string, updateTaskDto: UpdateTaskDto, actor?: { id: string; role: string }) {
+    await this.assertCanModifyTask(id, actor, 'update');
     const oldTask = await this.findOne(id);
 
     const dto = updateTaskDto as any;
+    await this.assertHierarchyChangeAllowed(id, oldTask, dto, actor!);
 
     if (dto.status === 'COMPLETED') {
       const pendingSubtasks = (oldTask.subTasks ?? []).filter((st: any) => st.status !== 'COMPLETED');
@@ -2316,7 +1017,9 @@ export class TasksService {
     }
   }
 
-  async remove(id: string, userId?: string) {
+  async remove(id: string, actor?: { id: string; role: string }) {
+    await this.assertCanModifyTask(id, actor, 'delete');
+    const userId = actor?.id;
     const task = await this.findOne(id);
     await this.prisma.auditLog.create({
       data: {

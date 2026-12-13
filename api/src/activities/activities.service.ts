@@ -159,6 +159,21 @@ export class ActivitiesService {
     return `${start} – ${end}`;
   }
 
+  /**
+   * Who may be recorded as having assigned an activity (finding F-15): the caller, or the
+   * caller's reporting authority when logging work their manager asked for. Naming anyone
+   * else would show them as the assigner and give them manage rights on the activity.
+   */
+  private async assertAssignerAllowed(assignedById: string | null | undefined, actor: Actor) {
+    if (!assignedById || assignedById === actor.id || actor.role === 'ADMIN') return;
+    const me = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { reportingAuthorityId: true },
+    });
+    if (me?.reportingAuthorityId && me.reportingAuthorityId === assignedById) return;
+    throw new ForbiddenException('"Assigned by" can only be yourself or your reporting authority');
+  }
+
   private async loadOwnedActivity(id: string, actor: Actor) {
     const activity = await this.prisma.activity.findUnique({
       where: { id },
@@ -491,6 +506,7 @@ export class ActivitiesService {
 
     await this.assertAssigneesValid(Array.from(new Set([...requested, ...watcherIds, ...escalatorIds])));
     if (dto.descriptionAudioFile) this.voice.assertExists(dto.descriptionAudioFile);
+    await this.assertAssignerAllowed(dto.assignedById, actor);
 
     const created = await this.prisma.activity.create({
       data: {
@@ -570,6 +586,9 @@ export class ActivitiesService {
     }
 
     if (dto.descriptionAudioFile) this.voice.assertExists(dto.descriptionAudioFile);
+    if (dto.assignedById && dto.assignedById !== activity.assignedById) {
+      await this.assertAssignerAllowed(dto.assignedById, actor);
+    }
     const audioChanged = Boolean(dto.descriptionAudioFile) || dto.removeDescriptionAudio === true;
 
     const datesChanged = !dayjs(startAt).isSame(activity.startAt) || !dayjs(endAt).isSame(activity.endAt);

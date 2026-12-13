@@ -14,7 +14,7 @@ const isImageUri = (url?: string | null) => {
 import * as Haptics from "expo-haptics";
 import { SkeletonTaskList } from "@/src/components/skeleton-task-card";
 import { Fab } from "@/src/components/fab";
-import { ClockWidget } from "@/src/components/clock-widget";
+// import { ClockWidget } from "@/src/components/clock-widget"; // clock-in disabled
 import { TaskComposer, type ComposerKind } from "@/src/components/task-composer";
 import { ConfirmDeleteModal } from "@/src/components/confirm-delete-modal";
 import { ConfirmSignOutModal } from "@/src/components/confirm-sign-out-modal";
@@ -842,6 +842,7 @@ export default function TasksScreen() {
             color={refreshing ? colors.brandPrimary : colors.onSurface}
           />
         </Pressable>
+        {/* Clock in / out header button — disabled for now
         <Pressable
           testID="open-clock-btn"
           onPress={() => setClockModal(true)}
@@ -891,6 +892,7 @@ export default function TasksScreen() {
             />
           ) : null}
         </Pressable>
+        */}
         <Pressable
           testID="open-notifications-btn"
           onPress={() => setNotificationsModal(true)}
@@ -1583,6 +1585,7 @@ export default function TasksScreen() {
           setDetailTask(task);
         }}
       />
+      {/* Clock in / out modal — disabled for now
       {clockModal && (
         <Modal
           visible={clockModal}
@@ -1598,6 +1601,7 @@ export default function TasksScreen() {
           </Pressable>
         </Modal>
       )}
+      */}
     </View>
   );
 }
@@ -2619,6 +2623,7 @@ function DrawerSheet(props: {
             <View style={styles.drawerSectionHeader}>
               <Text style={styles.drawerSection}>Tools</Text>
             </View>
+            {/* Attendance & Clock drawer item — disabled for now
             <Pressable
               testID="drawer-attendance"
               onPress={() => setAttendanceModal(true)}
@@ -2652,6 +2657,7 @@ function DrawerSheet(props: {
               </View>
               <Ionicons name="chevron-forward" size={16} color={colors.muted} />
             </Pressable>
+            */}
             <Pressable testID="drawer-focus" onPress={onNavigateFocus} style={({ pressed }) => [styles.drawerRow, pressed && styles.rowPressed]}>
               <View style={styles.drawerIcon}><Ionicons name="timer-outline" size={18} color={colors.brandPrimary} /></View>
               <View style={{ flex: 1 }}>
@@ -2672,6 +2678,7 @@ function DrawerSheet(props: {
         </Pressable>
       </Pressable>
 
+      {/* Attendance modal — disabled for now
       {attendanceModal && (
         <Modal
           visible={attendanceModal}
@@ -2687,6 +2694,7 @@ function DrawerSheet(props: {
           </Pressable>
         </Modal>
       )}
+      */}
     </Modal>
   );
 }

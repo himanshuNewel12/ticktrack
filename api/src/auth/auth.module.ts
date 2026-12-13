@@ -5,6 +5,9 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './strategies/jwt.strategy';
+import { ActiveUserService } from './active-user.service';
+import { TokenRevocationService } from './token-revocation.service';
+import { accessTokenTtl, JWT_ALGORITHM } from './auth.config';
 import { PrismaModule } from '../prisma/prisma.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 
@@ -18,13 +21,15 @@ import { NotificationsModule } from '../notifications/notifications.module';
       useFactory: (configService: ConfigService) => ({
         secret: configService.getOrThrow<string>('JWT_SECRET'),
         signOptions: {
-          expiresIn: configService.get('JWT_EXPIRES_IN', '24h') as any,
+          expiresIn: accessTokenTtl() as any,
+          algorithm: JWT_ALGORITHM,
         },
+        verifyOptions: { algorithms: [JWT_ALGORITHM] },
       }),
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy],
+  providers: [AuthService, JwtStrategy, ActiveUserService, TokenRevocationService],
   controllers: [AuthController],
   exports: [AuthService],
 })

@@ -1,36 +1,44 @@
 import { Controller, Get, Post, Patch, Delete, Body, Param, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { RolesGuard, PermissionsGuard } from '../auth/guards/rbac.guard';
+import { Permissions } from '../auth/decorators/rbac.decorator';
+import { Permission } from '../auth/constants/rbac.constants';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { ListsService } from './lists.service';
+import { CreateListDto, UpdateListDto } from './dto/list.dto';
 
 @ApiTags('Lists')
 @ApiBearerAuth()
 @Controller({ path: 'lists', version: '1' })
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
 export class ListsController {
   constructor(private readonly listsService: ListsService) {}
 
   @Get()
-  @ApiOperation({ summary: 'Get all task lists for the user including system and project lists' })
+  @Permissions(Permission.ACTIVITY_VIEW)
+  @ApiOperation({ summary: 'Get the task lists of the user: system lists, own lists and projects the user is involved in' })
   findAll(@CurrentUser() user: any) {
     return this.listsService.findAll({ id: user.userId, role: user.role });
   }
 
   @Post()
+  @Permissions(Permission.ACTIVITY_VIEW)
   @ApiOperation({ summary: 'Create a new user custom task list' })
-  create(@Body() dto: { name: string; emoji?: string; color?: string }, @CurrentUser() user: any) {
+  create(@Body() dto: CreateListDto, @CurrentUser() user: any) {
     return this.listsService.create(dto, { id: user.userId });
   }
 
   @Patch(':id')
-  @ApiOperation({ summary: 'Update a task list' })
-  update(@Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+  @Permissions(Permission.ACTIVITY_VIEW)
+  @ApiOperation({ summary: 'Update one of your own task lists' })
+  update(@Param('id') id: string, @Body() dto: UpdateListDto, @CurrentUser() user: any) {
     return this.listsService.update(id, dto, { id: user.userId });
   }
 
   @Delete(':id')
-  @ApiOperation({ summary: 'Delete a task list' })
+  @Permissions(Permission.ACTIVITY_VIEW)
+  @ApiOperation({ summary: 'Remove a list from your view (never deletes projects or their data)' })
   remove(@Param('id') id: string, @CurrentUser() user: any) {
     return this.listsService.remove(id, { id: user.userId });
   }

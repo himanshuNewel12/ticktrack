@@ -65,9 +65,13 @@ export class CreateTimesheetEntryDto {
 }
 
 export class CreateWeeklyTimesheetDto {
+  /**
+   * Ignored: the timesheet always belongs to the authenticated caller (finding F-03).
+   * Still accepted so existing app versions that send it keep working.
+   */
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  userId: string;
+  userId?: string;
 
   @IsDateString()
   @IsNotEmpty()

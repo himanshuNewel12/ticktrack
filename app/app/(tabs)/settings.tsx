@@ -7,7 +7,7 @@ import * as ImagePicker from "expo-image-picker";
 
 import { useApp } from "@/src/app-context";
 import { ConfirmSignOutModal } from "@/src/components/confirm-sign-out-modal";
-import { ClockWidget } from "@/src/components/clock-widget";
+// import { ClockWidget } from "@/src/components/clock-widget"; // clock-in disabled
 import { useBiometrics } from "@/src/components/biometric-auth-guard";
 import { storage } from "@/src/utils/storage";
 import { markExternalActivity } from "@/src/utils/crash-reporter";
@@ -203,10 +203,11 @@ export default function SettingsScreen() {
           <Ionicons name="chevron-forward" size={20} color={colors.muted} />
         </Pressable>
 
-        {/* Attendance & Clock In / Out Card */}
+        {/* Attendance & Clock In / Out Card — disabled for now
         <View style={{ marginBottom: 14 }}>
           <ClockWidget variant="card" />
         </View>
+        */}
 
         {/* Security / Biometric Lock Card */}
         {isBiometricSupported ? (
@@ -260,7 +261,9 @@ export default function SettingsScreen() {
 
         {/* Tools card */}
         <View style={styles.card}>
+          {/* Timesheet filling — disabled for now
           <SettingRow testID="row-timesheet" icon="time-outline" iconBg={colors.brandPrimary} label="Fill today's timesheet" onPress={() => router.push("/timesheet")} styles={styles} colors={colors} />
+          */}
           <SettingRow testID="row-focus" icon="timer" iconBg={colors.info} label="Focus timer" onPress={() => router.push("/(tabs)/focus")} styles={styles} colors={colors} last />
         </View>
 

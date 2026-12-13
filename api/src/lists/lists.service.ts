@@ -1,5 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { projectAccessWhere } from '../projects/project-access';
+import { CreateListDto, UpdateListDto } from './dto/list.dto';
 
 export type TaskListDto = {
   id: string;
@@ -11,6 +14,19 @@ export type TaskListDto = {
   created_at: string;
 };
 
+/** Per-user caps on the in-memory list state (finding F-16). */
+const MAX_CUSTOM_LISTS_PER_USER = 50;
+const MAX_HIDDEN_LISTS_PER_USER = 500;
+/** Upper bound on users tracked in memory; the oldest entries are dropped beyond it. */
+const MAX_TRACKED_USERS = 10_000;
+
+/**
+ * Task lists shown in the mobile app: three system lists, the user's own custom lists and
+ * the projects the user is involved in.
+ *
+ * Removing a list only hides it for that user. This service never deletes projects or
+ * project data (finding F-01): that belongs to the web application behind PROJECT_DELETE.
+ */
 @Injectable()
 export class ListsService {
   private customLists: Map<string, TaskListDto[]> = new Map();
@@ -27,7 +43,9 @@ export class ListsService {
       { id: 'work', name: 'Work', emoji: '💼', color: '#8B5CF6', system: true, order: 2, created_at: new Date().toISOString() },
     ];
 
+    // Only projects the user manages, created or is allocated to (findings F-01, F-14).
     const projects = await this.prisma.project.findMany({
+      where: projectAccessWhere(user),
       select: { id: true, name: true, createdAt: true },
       orderBy: { name: 'asc' },
     });
@@ -48,10 +66,15 @@ export class ListsService {
     return all.filter((item) => !userDeleted.has(item.id));
   }
 
-  async create(dto: { name: string; emoji?: string; color?: string }, user: { id: string }): Promise<TaskListDto> {
+  async create(dto: CreateListDto, user: { id: string }): Promise<TaskListDto> {
+    const current = this.customLists.get(user.id) ?? [];
+    if (current.length >= MAX_CUSTOM_LISTS_PER_USER) {
+      throw new BadRequestException(`You can have at most ${MAX_CUSTOM_LISTS_PER_USER} lists`);
+    }
+
     const list: TaskListDto = {
-      id: `list-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-      name: dto.name,
+      id: `list-${randomUUID()}`,
+      name: dto.name.trim(),
       emoji: dto.emoji || '📁',
       color: dto.color || '#3B82F6',
       system: false,
@@ -59,64 +82,52 @@ export class ListsService {
       created_at: new Date().toISOString(),
     };
 
-    const current = this.customLists.get(user.id) ?? [];
-    this.customLists.set(user.id, [...current, list]);
-
-    const userDeleted = this.deletedListIds.get(user.id);
-    if (userDeleted) {
-      userDeleted.delete(list.id);
-    }
-
+    this.remember(this.customLists, user.id, [...current, list]);
     return list;
   }
 
-  async update(id: string, dto: Partial<TaskListDto>, user: { id: string }): Promise<TaskListDto | null> {
+  async update(id: string, dto: UpdateListDto, user: { id: string }): Promise<TaskListDto> {
     const current = this.customLists.get(user.id) ?? [];
     const index = current.findIndex((item) => item.id === id);
-    if (index !== -1) {
-      current[index] = { ...current[index], ...dto };
-      this.customLists.set(user.id, current);
-      return current[index];
-    }
-    return null;
+    if (index === -1) throw new NotFoundException('List not found');
+
+    // Only the editable fields; id, system and created_at cannot be overwritten.
+    const { name, emoji, color, order } = dto;
+    current[index] = {
+      ...current[index],
+      ...(name !== undefined ? { name: name.trim() } : {}),
+      ...(emoji !== undefined ? { emoji } : {}),
+      ...(color !== undefined ? { color } : {}),
+      ...(order !== undefined ? { order } : {}),
+    };
+    return current[index];
   }
 
   async remove(id: string, user: { id: string }): Promise<{ success: boolean }> {
-    // 1. Mark in user's deleted set
-    if (!this.deletedListIds.has(user.id)) {
-      this.deletedListIds.set(user.id, new Set());
-    }
-    this.deletedListIds.get(user.id)!.add(id);
-
-    // 2. Remove from custom lists map
     const current = this.customLists.get(user.id) ?? [];
-    this.customLists.set(user.id, current.filter((item) => item.id !== id));
+    const isCustom = current.some((item) => item.id === id);
 
-    // 3. Clean up DB dependencies and delete Project record if it exists
-    try {
-      await this.prisma.task.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.allocation.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.milestone.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.risk.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.issue.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.timesheetEntry.deleteMany({
-        where: { projectId: id },
-      }).catch(() => {});
-      await this.prisma.project.delete({
-        where: { id },
-      });
-    } catch {}
+    if (isCustom) {
+      this.customLists.set(user.id, current.filter((item) => item.id !== id));
+    } else {
+      // A system or project list: hide it for this user only.
+      const hidden = this.deletedListIds.get(user.id) ?? new Set<string>();
+      if (hidden.size >= MAX_HIDDEN_LISTS_PER_USER) {
+        throw new BadRequestException('Too many hidden lists');
+      }
+      hidden.add(String(id).slice(0, 100));
+      this.remember(this.deletedListIds, user.id, hidden);
+    }
 
     return { success: true };
+  }
+
+  private remember<V>(map: Map<string, V>, userId: string, value: V) {
+    map.delete(userId);
+    if (map.size >= MAX_TRACKED_USERS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(userId, value);
   }
 }

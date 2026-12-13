@@ -11,7 +11,7 @@ import { Permissions } from '../auth/decorators/rbac.decorator';
 import { Permission } from '../auth/constants/rbac.constants';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { ActivitiesService } from './activities.service';
-import { ActivityVoiceService, MAX_VOICE_BYTES } from './activity-voice.service';
+import { ActivityVoiceService, VOICE_UPLOAD_LIMITS } from './activity-voice.service';
 import { CreateActivityDto } from './dto/create-activity.dto';
 import { PostponeActivityDto } from './dto/postpone-activity.dto';
 import { ActivityActionDto } from './dto/activity-action.dto';
@@ -39,7 +39,7 @@ export class ActivitiesController {
   @Permissions(Permission.ACTIVITY_VIEW)
   @ApiOperation({ summary: 'Upload a voice note; send the returned file name as a remark / description audio field' })
   @ApiConsumes('multipart/form-data')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_VOICE_BYTES } }))
+  @UseInterceptors(FileInterceptor('file', { limits: VOICE_UPLOAD_LIMITS }))
   uploadVoice(@UploadedFile() file: Express.Multer.File) {
     return this.voice.save(file);
   }
@@ -50,6 +50,7 @@ export class ActivitiesController {
   streamVoice(@Param('file') file: string, @Res() res: Response) {
     const { fullPath, mime } = this.voice.resolve(file);
     res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.sendFile(fullPath);
   }

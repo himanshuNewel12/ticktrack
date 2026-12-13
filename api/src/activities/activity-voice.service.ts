@@ -16,6 +16,35 @@ const MIME_BY_EXT: Record<string, string> = {
   wav: 'audio/wav', '3gp': 'audio/3gpp', webm: 'audio/webm', ogg: 'audio/ogg', caf: 'audio/x-caf',
 };
 
+/** Multer limits for the voice upload route (finding F-13). */
+export const VOICE_UPLOAD_LIMITS = { fileSize: MAX_VOICE_BYTES, files: 1, fields: 5, parts: 6, fieldSize: 16 * 1024 };
+
+/** First-bytes check per audio container, so a renamed HTML or script file is refused. */
+function looksLikeAudio(ext: string, head: Buffer): boolean {
+  const at = (text: string, offset = 0) =>
+    head.length >= offset + text.length && head.toString('latin1', offset, offset + text.length) === text;
+  switch (ext) {
+    case 'm4a':
+    case 'mp4':
+    case '3gp':
+      return at('ftyp', 4);
+    case 'mp3':
+      return at('ID3') || (head.length > 1 && head[0] === 0xff && (head[1] & 0xe0) === 0xe0);
+    case 'aac':
+      return at('ID3') || (head.length > 1 && head[0] === 0xff && (head[1] & 0xf6) === 0xf0);
+    case 'wav':
+      return at('RIFF') && at('WAVE', 8);
+    case 'ogg':
+      return at('OggS');
+    case 'webm':
+      return head.length > 3 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+    case 'caf':
+      return at('caff');
+    default:
+      return false;
+  }
+}
+
 @Injectable()
 export class ActivityVoiceService {
   private readonly dir: string;
@@ -29,6 +58,9 @@ export class ActivityVoiceService {
     if (!file?.buffer?.length) throw new BadRequestException('No audio file received');
     const ext = (file.originalname.split('.').pop() || '').toLowerCase();
     if (!MIME_BY_EXT[ext] || (!file.mimetype.startsWith('audio/') && file.mimetype !== 'video/mp4')) {
+      throw new BadRequestException('Unsupported audio format');
+    }
+    if (!looksLikeAudio(ext, file.buffer.subarray(0, 64))) {
       throw new BadRequestException('Unsupported audio format');
     }
     const fileName = `${randomUUID()}.${ext}`;

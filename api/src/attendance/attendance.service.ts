@@ -10,21 +10,48 @@ import {
   resolveTimeZone,
 } from './time-zone.util';
 
+/** Used when neither the user's location nor their shift's location names a time zone. */
+function fallbackTimeZone(): string {
+  return process.env.APP_DEFAULT_TIME_ZONE?.trim() || 'Asia/Kolkata';
+}
+
 @Injectable()
 export class AttendanceService {
   constructor(
     private prisma: PrismaService,
   ) {}
 
-  async getTodayStatus(userId: string, timeZone?: string) {
-    const resolvedTimeZone = resolveTimeZone(timeZone);
+  /**
+   * The time zone that decides a user's attendance day and "late" status: the user's
+   * location, else their shift's location, else APP_DEFAULT_TIME_ZONE. A time zone sent by
+   * the client is no longer trusted for these decisions (finding F-15).
+   */
+  async resolveUserTimeZone(userId: string): Promise<string> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        location: { select: { timezone: true } },
+        shift: { select: { location: { select: { timezone: true } } } },
+      },
+    });
+    const candidate = user?.location?.timezone || user?.shift?.location?.timezone || fallbackTimeZone();
+    try {
+      return resolveTimeZone(candidate);
+    } catch {
+      return resolveTimeZone(fallbackTimeZone());
+    }
+  }
+
+  /** `_clientTimeZone` is accepted for compatibility and ignored (finding F-15). */
+  async getTodayStatus(userId: string, _clientTimeZone?: string) {
+    const resolvedTimeZone = await this.resolveUserTimeZone(userId);
     const now = new Date();
     const dayRange = getZonedDayRange(now, resolvedTimeZone);
     return this.findAttendanceInRange(userId, dayRange);
   }
 
   async checkIn(userId: string, dto: CheckInDto) {
-    const timeZone = resolveTimeZone(dto.timeZone);
+    const timeZone = await this.resolveUserTimeZone(userId);
     const now = new Date();
     const dayRange = getZonedDayRange(now, timeZone);
     const dayParts = getZonedDateParts(now, timeZone);
@@ -80,8 +107,8 @@ export class AttendanceService {
   }
 
   async checkOut(userId: string, dto: CheckOutDto) {
-    const timeZone = resolveTimeZone(dto.timeZone);
-    const record = await this.getTodayStatus(userId, timeZone);
+    const timeZone = await this.resolveUserTimeZone(userId);
+    const record = await this.getTodayStatus(userId);
     if (!record) {
       throw new BadRequestException('No check-in found for today');
     }
@@ -118,8 +145,8 @@ export class AttendanceService {
     });
   }
 
-  async getDailySummary(userId: string, date: string, timeZone?: string) {
-    const resolvedTimeZone = resolveTimeZone(timeZone);
+  async getDailySummary(userId: string, date: string, _clientTimeZone?: string) {
+    const resolvedTimeZone = await this.resolveUserTimeZone(userId);
     const dayRange = getZonedDateOnlyRange(date, resolvedTimeZone);
 
     const attendance = await this.prisma.attendance.findFirst({
@@ -447,8 +474,8 @@ export class AttendanceService {
    * (evaluated in `timeZone`, default UTC) — or an approved regularization standing
    * in for a missed one. Used to gate timesheet entry creation.
    */
-  async hasCheckedIn(userId: string, date: Date, timeZone?: string): Promise<boolean> {
-    const resolvedTimeZone = resolveTimeZone(timeZone);
+  async hasCheckedIn(userId: string, date: Date, _clientTimeZone?: string): Promise<boolean> {
+    const resolvedTimeZone = await this.resolveUserTimeZone(userId);
     const dayRange = getZonedDayRange(date, resolvedTimeZone);
     const record = await this.prisma.attendance.findFirst({
       where: {

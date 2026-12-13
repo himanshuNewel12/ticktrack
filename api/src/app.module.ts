@@ -18,6 +18,7 @@ import { ListsModule } from './lists/lists.module';
 import { FilesModule } from './files/files.module';
 import { AppCrashLogsModule } from './app-crash-logs/app-crash-logs.module';
 import { HealthController } from './health.controller';
+import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 
 /**
  * Mobile application API. Uses the same PostgreSQL database / tables as the main backend.
@@ -50,6 +51,8 @@ import { HealthController } from './health.controller';
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
     { provide: APP_INTERCEPTOR, useClass: LoggingInterceptor },
     { provide: APP_GUARD, useClass: ThrottlerGuard },
+    // Authentication is the default for every route; opt out with @Public().
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
   ],
 })
 export class AppModule {}

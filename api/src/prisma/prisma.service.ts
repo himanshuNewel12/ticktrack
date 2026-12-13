@@ -1,7 +1,7 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { requestContext } from '../common/request-context';
-import { ensureSchema } from './ensure-schema';
+import { redactSensitive } from '../common/redact';
 
 const MODELS_TO_AUDIT = [
   'User', 'Project', 'Freelancer', 'Vendor', 'Allocation',
@@ -16,8 +16,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
   async onModuleInit() {
     this._registerAuditMiddleware();
+    // No schema changes from this service (finding D-01): the backend owns all migrations.
     await this.$connect();
-    await ensureSchema(this);
   }
 
   async onModuleDestroy() {
@@ -103,6 +103,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     before: unknown;
     after: unknown;
   }) {
+    // Credentials (password hash, reset token, push token…) never enter audit snapshots
+    // (finding F-04).
+    const before = redactSensitive(entry.before);
+    const after = redactSensitive(entry.after);
+
     // Fire-and-forget — audit failures must never break the primary operation
     this.auditLog
       .create({
@@ -111,9 +116,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           module: entry.module,
           entityId: entry.entityId,
           userId: entry.userId,
-          before: entry.before as any,
-          after: entry.after as any,
-          details: { before: entry.before, after: entry.after } as any,
+          before: before as any,
+          after: after as any,
+          details: { before, after } as any,
         },
       })
       .catch((err) => this.logger.error('Audit log write failed', err));

@@ -1,29 +1,55 @@
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
+import { Logger, ValidationPipe, VersioningType } from '@nestjs/common';
 import { SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 import { buildSwaggerConfig } from './swagger.config';
 import { SensitiveDataInterceptor } from './common/interceptors/sensitive-data.interceptor';
 import { requestContext } from './common/request-context';
+import { assertAuthSecrets } from './auth/auth.config';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 
-async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
-  const allowedOrigins = (process.env.FRONTEND_URL ?? '')
-    .split(',')
-    .map((origin) => origin.trim().replace(/\/$/, ''))
-    .filter(Boolean);
+const logger = new Logger('Bootstrap');
 
-  if (process.env.NODE_ENV === 'production') {
-    app.set('trust proxy', 1);
+/**
+ * Which proxies may set X-Forwarded-For (finding F-09). TRUST_PROXY accepts the Express
+ * values: a hop count, "loopback", or a comma-separated list of addresses / CIDRs.
+ * Default in production is "loopback": only a reverse proxy on the same host is trusted,
+ * so a client reaching the port directly cannot choose its own IP.
+ */
+function resolveTrustProxy(): boolean | number | string | string[] {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw) return process.env.NODE_ENV === 'production' ? 'loopback' : false;
+  if (raw === 'false') return false;
+  if (raw === 'true') {
+    logger.warn('TRUST_PROXY=true trusts every hop; clients can spoof their IP. Use a hop count or address list.');
+    return true;
   }
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw.split(',').map((v) => v.trim()).filter(Boolean);
+}
 
-  const document = SwaggerModule.createDocument(app, buildSwaggerConfig());
-  SwaggerModule.setup('api/docs', app, document);
+/** Swagger is off in production unless SWAGGER_ENABLED=true (finding F-11). */
+function swaggerEnabled(): boolean {
+  const flag = process.env.SWAGGER_ENABLED?.trim().toLowerCase();
+  if (flag === 'true') return true;
+  if (flag === 'false') return false;
+  return process.env.NODE_ENV !== 'production';
+}
 
+async function bootstrap() {
+  assertAuthSecrets(logger);
+
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
+  const isProduction = process.env.NODE_ENV === 'production';
+
+  app.set('trust proxy', resolveTrustProxy());
+
+  // Helmet first, so every response (Swagger included) carries the security headers.
   app.use(helmet({ crossOriginResourcePolicy: false }));
+  app.useBodyParser('json', { limit: '256kb' });
+  app.useBodyParser('urlencoded', { limit: '256kb', extended: true });
   app.use(cookieParser());
 
   // Per-request AsyncLocalStorage context for userId propagation to Prisma middleware
@@ -38,18 +64,41 @@ async function bootstrap() {
   );
   app.useGlobalInterceptors(new SensitiveDataInterceptor());
 
+  if (swaggerEnabled()) {
+    const document = SwaggerModule.createDocument(app, buildSwaggerConfig());
+    SwaggerModule.setup('api/docs', app, document);
+  }
+
+  // CORS only matters for browser clients; the mobile app is not subject to it. Origins
+  // are never reflected: without FRONTEND_URL, production allows no cross-origin calls
+  // (finding F-07) and development allows localhost only.
+  const allowedOrigins = (process.env.FRONTEND_URL ?? '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  if (allowedOrigins.length === 0 && isProduction) {
+    logger.warn('FRONTEND_URL is empty: cross-origin browser requests are disabled');
+  }
   app.enableCors({
-    origin: allowedOrigins.length > 0 ? allowedOrigins : true,
+    origin:
+      allowedOrigins.length > 0
+        ? allowedOrigins
+        : isProduction
+          ? false
+          : [/^https?:\/\/localhost(:\d+)?$/, /^https?:\/\/127\.0\.0\.1(:\d+)?$/],
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
     allowedHeaders: 'Content-Type, Accept, Authorization, X-Requested-With',
   });
 
-  const port = process.env.PORT || 4002;
-  await app.listen(port, '0.0.0.0');
+  // Bind to loopback by default so only the local reverse proxy can reach the service
+  // (finding F-09). Set HOST to a private interface address if the proxy is elsewhere.
+  const port = Number(process.env.PORT) || 4002;
+  const host = process.env.HOST?.trim() || '127.0.0.1';
+  await app.listen(port, host);
   const dbUrl = process.env.DATABASE_URL ?? '(not set)';
-  console.log('[BOOT] DB host/name:', dbUrl.replace(/:\/\/[^@]*@/, '://***@'));
-  console.log('NODE_ENV:', process.env.NODE_ENV);
-  console.log(`Application API is running on port ${port}`);
+  logger.log(`DB host/name: ${dbUrl.replace(/:\/\/[^@]*@/, '://***@')}`);
+  logger.log(`NODE_ENV: ${process.env.NODE_ENV}`);
+  logger.log(`Application API is listening on ${host}:${port}`);
 }
 bootstrap();

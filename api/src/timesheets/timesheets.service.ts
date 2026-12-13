@@ -12,8 +12,6 @@ import { AdminConfigService } from '../admin-config/admin-config.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ProjectsService } from '../projects/projects.service';
 import { AttendanceService } from '../attendance/attendance.service';
-import * as ExcelJS from 'exceljs';
-import { Readable } from 'stream';
 import dayjs from 'dayjs';
 
 @Injectable()
@@ -108,13 +106,17 @@ export class TimesheetsService {
     }
   }
 
-  async getOrCreateWeekly(dto: CreateWeeklyTimesheetDto) {
+  /**
+   * The caller's own timesheet for a week. The user is always the authenticated caller;
+   * any userId in the request body is ignored (finding F-03).
+   */
+  async getOrCreateWeekly(dto: CreateWeeklyTimesheetDto, actorId: string) {
     await this.assertWithinCreationWindow(dto.startDate);
 
     const timesheet = await this.prisma.timesheet.findUnique({
       where: {
         user_week: {
-          userId: dto.userId,
+          userId: actorId,
           startDate: new Date(dto.startDate),
         },
       },
@@ -125,7 +127,7 @@ export class TimesheetsService {
 
     return this.prisma.timesheet.create({
       data: {
-        userId: dto.userId,
+        userId: actorId,
         startDate: new Date(dto.startDate),
         endDate: new Date(dto.endDate),
         status: TimesheetStatus.DRAFT,
@@ -142,6 +144,9 @@ export class TimesheetsService {
     if (!timesheet) {
       throw new NotFoundException(`Timesheet with ID ${timesheetId} not found`);
     }
+
+    // Only the owner (or an admin) may log hours on a timesheet (finding F-03).
+    this.assertCanWriteTimesheet(timesheet, { id: actorId ?? '', role: actorRole });
 
     if (timesheet.status !== TimesheetStatus.DRAFT && timesheet.status !== TimesheetStatus.REJECTED) {
       throw new BadRequestException('Cannot add entries to a submitted or approved timesheet');
@@ -406,748 +411,8 @@ export class TimesheetsService {
     };
   }
 
-  // ── Bulk Fill (Excel template download + upload) ──────────────────────────
-
-  /**
-   * Scoped, per-user data a person can log against. Reused by both the template
-   * generator (to build the cascading dropdowns) and the upload parser (to resolve
-   * labels back to ids), so dropdown values and import resolution stay in lock-step.
-   *
-   * Each task carries its resolved task type (own `taskTypeMasterId`, else its
-   * parent task's — one level, mirroring the on-screen entry form). The task-type
-   * tree drives the Task→Activity→Sub-Activity cascade.
-   */
-  private async getBulkFillScope(user: { id: string; role: string }) {
-    const projectWhere: any = {};
-    if (user.role !== 'ADMIN') {
-      projectWhere.OR = [
-        { pmId: user.id },
-        { createdById: user.id },
-        { allocations: { some: { userId: user.id } } },
-      ];
-    }
-    const projects = await this.prisma.project.findMany({
-      where: projectWhere,
-      select: { id: true, name: true, projectCode: true },
-      orderBy: { name: 'asc' },
-    });
-    const projectIds = projects.map((p) => p.id);
-
-    // Only the user's own assigned tasks — this also enforces "log only for tasks
-    // assigned to you" at resolution time (a row citing someone else's task won't match).
-    const rawTasks = projectIds.length
-      ? await this.prisma.task.findMany({
-          where: {
-            projectId: { in: projectIds },
-            OR: [{ assigneeId: user.id }, { taskAssignees: { some: { userId: user.id } } }],
-          },
-          select: {
-            id: true,
-            title: true,
-            projectId: true,
-            taskTypeMasterId: true,
-            parent: { select: { taskTypeMasterId: true } },
-          },
-          orderBy: { title: 'asc' },
-        })
-      : [];
-    const tasks = rawTasks.map((t) => ({
-      id: t.id,
-      title: t.title,
-      projectId: t.projectId,
-      typeId: t.taskTypeMasterId ?? t.parent?.taskTypeMasterId ?? null,
-    }));
-
-    // Active task-type tree → activity / sub-activity lookup maps (active-only at
-    // every level, matching task-type-master.service.getTree()).
-    const tree = await this.prisma.taskTypeMaster.findMany({
-      where: { isActive: true },
-      select: {
-        id: true,
-        activities: {
-          where: { isActive: true },
-          orderBy: { name: 'asc' },
-          select: {
-            id: true,
-            name: true,
-            subActivities: {
-              where: { isActive: true },
-              orderBy: { name: 'asc' },
-              select: { id: true, name: true },
-            },
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
-    const activitiesByType = new Map<string, { id: string; name: string }[]>();
-    const subsByActivity = new Map<string, { id: string; name: string }[]>();
-    const subActivities: { id: string; name: string }[] = [];
-    for (const tt of tree) {
-      activitiesByType.set(tt.id, tt.activities.map((a) => ({ id: a.id, name: a.name })));
-      for (const a of tt.activities) {
-        subsByActivity.set(a.id, a.subActivities.map((s) => ({ id: s.id, name: s.name })));
-        subActivities.push(...a.subActivities.map((s) => ({ id: s.id, name: s.name })));
-      }
-    }
-
-    return { projects, tasks, activitiesByType, subsByActivity, subActivities };
-  }
-
-  async generateBulkTemplate(user: { id: string; role: string }): Promise<Buffer> {
-    const { backdatedDaysLimit } = await this.getSettings();
-    const { projects, tasks, activitiesByType, subsByActivity } = await this.getBulkFillScope(user);
-
-    // Labels carry a short id suffix so (a) the importer resolves them unambiguously
-    // and (b) the cascade's MATCH is exact — project/task/activity/sub names are not
-    // globally unique. The suffix is id.slice(0,8), parsed back on import by startsWith.
-    const nameCounts = new Map<string, number>();
-    projects.forEach((p) => {
-      const k = (p.name ?? '').trim().toLowerCase();
-      nameCounts.set(k, (nameCounts.get(k) ?? 0) + 1);
-    });
-    const projectById = new Map(projects.map((p) => [p.id, p]));
-    const projectDisplay = (p: { id: string; name: string; projectCode: string | null }) => {
-      const isDup = (nameCounts.get((p.name ?? '').trim().toLowerCase()) ?? 0) > 1;
-      return isDup ? `${p.name} [${p.projectCode?.trim() || p.id.slice(0, 8)}]` : p.name;
-    };
-    const taskDisplay = (t: { id: string; title: string; projectId: string }) => {
-      const projName = projectById.get(t.projectId)?.name ?? '';
-      return `${t.title}${projName ? ` (${projName})` : ''} [${t.id.slice(0, 8)}]`;
-    };
-    const activityDisplay = (a: { id: string; name: string }) => `${a.name} [${a.id.slice(0, 8)}]`;
-    const subDisplay = (s: { id: string; name: string }) => `${s.name} [${s.id.slice(0, 8)}]`;
-
-    // Flat MATCH lists (order MUST match the matrix named-range order built below).
-    const projectNames = projects.map(projectDisplay).filter(Boolean) as string[];
-    const taskLabels = tasks.map(taskDisplay);
-    // Distinct activities reachable from the user's tasks' task types (first-seen order).
-    const activityById = new Map<string, { id: string; name: string }>();
-    for (const t of tasks) {
-      if (!t.typeId) continue;
-      for (const a of activitiesByType.get(t.typeId) ?? []) {
-        if (!activityById.has(a.id)) activityById.set(a.id, a);
-      }
-    }
-    const allActivities = [...activityById.values()];
-    const activityLabels = allActivities.map(activityDisplay);
-    const hoursValues = Array.from({ length: 24 }, (_, i) => i);           // 0..23
-    const minuteValues = Array.from({ length: 12 }, (_, i) => i * 5);      // 0,5,..,55
-
-    const BRAND = 'FF1F3A5F';
-    const BRAND_DARK = 'FF14243B';
-    const BASE_FONT = { name: 'Calibri', size: 11 } as const;
-
-    const COLUMNS = [
-      { header: 'Date', key: 'date', width: 14 },
-      { header: 'Project', key: 'project', width: 30 },
-      { header: 'Task', key: 'task', width: 40 },
-      { header: 'Activity', key: 'activity', width: 30 },
-      { header: 'Sub-Activity', key: 'subactivity', width: 30 },
-      { header: 'Hours', key: 'hours', width: 9 },
-      { header: 'Minutes', key: 'minutes', width: 9 },
-      { header: 'Description', key: 'description', width: 40 },
-    ];
-    const requiredKeys = new Set(['date', 'project', 'task', 'activity', 'subactivity', 'hours']);
-
-    const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'Newel Planner';
-
-    const sheet = workbook.addWorksheet('Entries', { views: [{ state: 'frozen', ySplit: 1 }] });
-    sheet.columns = COLUMNS.map((c) => ({
-      header: c.header + (requiredKeys.has(c.key) ? ' *' : ''),
-      key: c.key,
-      width: c.width,
-      style: { font: { ...BASE_FONT } },
-    }));
-    const headerRow = sheet.getRow(1);
-    headerRow.height = 26;
-    headerRow.eachCell((cell) => {
-      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: BRAND } };
-      cell.font = { ...BASE_FONT, bold: true, color: { argb: 'FFFFFFFF' } };
-      cell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-      cell.border = { bottom: { style: 'thin', color: { argb: BRAND_DARK } } };
-    });
-    sheet.getColumn('date').numFmt = 'yyyy-mm-dd';
-
-    // ── Hidden "Lists" sheet ───────────────────────────────────────────────
-    // Cols A-E: flat lists (A/D/E feed plain dropdowns; B/C are MATCH targets for
-    // the cascade). Then, after a spacer, three matrix blocks — one column per
-    // parent — each registered as a tight defined name so INDIRECT can resolve it.
-    const lists = workbook.addWorksheet('Lists', { state: 'hidden' });
-    const flatCols: { title: string; values: (string | number)[] }[] = [
-      { title: 'Projects', values: projectNames },       // A — Project dropdown + Task-cascade MATCH
-      { title: 'AllTasks', values: taskLabels },         // B — Activity-cascade MATCH
-      { title: 'AllActivities', values: activityLabels },// C — Sub-Activity-cascade MATCH
-      { title: 'Hours', values: hoursValues },           // D
-      { title: 'Minutes', values: minuteValues },        // E
-    ];
-    flatCols.forEach((lc, i) => {
-      lists.getColumn(i + 1).width = 28;
-      lists.getCell(1, i + 1).value = lc.title;
-      lc.values.forEach((v, r) => (lists.getCell(r + 2, i + 1).value = v as any));
-    });
-
-    // Matrix blocks (register `prefix_1..prefix_n` in the SAME order as the flat list).
-    let cursor = flatCols.length + 2; // leave a spacer column after the flat lists
-    const addMatrix = (prefix: string, columns: { header: string; items: string[] }[]) => {
-      columns.forEach((c, i) => {
-        const colNum = cursor + i;
-        lists.getColumn(colNum).width = 40;
-        lists.getCell(1, colNum).value = c.header;
-        c.items.forEach((v, r) => (lists.getCell(r + 2, colNum).value = v));
-        const letter = lists.getColumn(colNum).letter;
-        const lastRow = c.items.length > 0 ? c.items.length + 1 : 2;
-        workbook.definedNames.add(`Lists!$${letter}$2:$${letter}$${lastRow}`, `${prefix}_${i + 1}`);
-      });
-      cursor += columns.length + 1; // +1 spacer between blocks
-    };
-    // tk_i = tasks of project i (order = projects/col A)
-    addMatrix('tk', projects.map((p) => ({
-      header: projectDisplay(p) ?? '',
-      items: tasks.filter((t) => t.projectId === p.id).map(taskDisplay),
-    })));
-    // ac_j = activities of task j's task type (order = tasks/col B); empty if no type
-    addMatrix('ac', tasks.map((t) => ({
-      header: taskDisplay(t),
-      items: (t.typeId ? activitiesByType.get(t.typeId) ?? [] : []).map(activityDisplay),
-    })));
-    // sa_k = sub-activities of activity k (order = allActivities/col C)
-    addMatrix('sa', allActivities.map((a) => ({
-      header: activityDisplay(a),
-      items: (subsByActivity.get(a.id) ?? []).map(subDisplay),
-    })));
-
-    // ── Validations ────────────────────────────────────────────────────────
-    const colLetter = (key: string) =>
-      sheet.getColumn(COLUMNS.findIndex((c) => c.key === key) + 1).letter;
-    const flatRange = (flatColIdx: number, count: number) => {
-      const letter = lists.getColumn(flatColIdx).letter;
-      return `Lists!$${letter}$2:$${letter}$${Math.max(count + 1, 2)}`;
-    };
-    const addPlainDropdown = (key: string, flatColIdx: number, count: number, error: string) => {
-      const letter = colLetter(key);
-      for (let r = 2; r <= 1000; r++) {
-        sheet.getCell(`${letter}${r}`).dataValidation = {
-          type: 'list', allowBlank: true, formulae: [flatRange(flatColIdx, count)],
-          showErrorMessage: true, errorStyle: 'warning', errorTitle: 'Value not in list', error,
-        };
-      }
-    };
-    // Cascading dropdown: options resolved from the parent cell in the same row via
-    // INDIRECT("prefix_" & MATCH(parent, flatList, 0)). Works in Excel and WPS.
-    const addCascade = (key: string, prefix: string, parentKey: string, matchColLetter: string, matchCount: number, error: string) => {
-      const letter = colLetter(key);
-      const parentLetter = colLetter(parentKey);
-      const last = Math.max(matchCount + 1, 2);
-      for (let r = 2; r <= 1000; r++) {
-        const idx = `MATCH($${parentLetter}${r},Lists!$${matchColLetter}$2:$${matchColLetter}$${last},0)`;
-        sheet.getCell(`${letter}${r}`).dataValidation = {
-          type: 'list', allowBlank: true, formulae: [`INDIRECT("${prefix}_"&${idx})`],
-          showErrorMessage: true, errorStyle: 'warning', errorTitle: 'Value not in list', error,
-        };
-      }
-    };
-
-    addPlainDropdown('project', 1, projectNames.length, 'Pick a project from the dropdown.');
-    addCascade('task', 'tk', 'project', 'A', projectNames.length,
-      'Pick a Project first, then choose one of that project\'s tasks assigned to you.');
-    addCascade('activity', 'ac', 'task', 'B', taskLabels.length,
-      'Pick a Task first, then choose an activity for that task.');
-    addCascade('subactivity', 'sa', 'activity', 'C', activityLabels.length,
-      'Pick an Activity first, then choose a sub-activity.');
-    addPlainDropdown('hours', 4, hoursValues.length, 'Hours must be a whole number between 0 and 23.');
-    addPlainDropdown('minutes', 5, minuteValues.length, 'Minutes must be one of 0, 5, 10, …, 55.');
-
-    // Date: within the admin-configured backdated window, up to today (no future).
-    const earliest = dayjs().subtract(backdatedDaysLimit, 'day').startOf('day').toDate();
-    const today = dayjs().endOf('day').toDate();
-    const dateLetter = colLetter('date');
-    for (let r = 2; r <= 1000; r++) {
-      sheet.getCell(`${dateLetter}${r}`).dataValidation = {
-        type: 'date', operator: 'between', allowBlank: true, formulae: [earliest, today],
-        showInputMessage: true, promptTitle: 'Enter a date',
-        prompt: `YYYY-MM-DD, within the last ${backdatedDaysLimit} day(s). Future dates are not allowed.`,
-        showErrorMessage: true, errorStyle: 'warning', errorTitle: 'Invalid date',
-        error: `Date must be within the last ${backdatedDaysLimit} day(s) and not in the future.`,
-      };
-    }
-
-    return Buffer.from(await workbook.xlsx.writeBuffer());
-  }
-
-  /**
-   * Parse a filled bulk-fill template and create timesheet entries for the current
-   * user. Reuses getOrCreateWeekly (enforces the admin-configured allowed-days
-   * window) and addEntry (all per-entry validations), so nothing is bypassed.
-   * Valid rows import even if others fail; returns a row-by-row report.
-   */
-  async bulkUploadEntries(
-    file: Express.Multer.File,
-    user: { id: string; role: string },
-    timeZone?: string,
-  ): Promise<{
-    batchId: string;
-    imported: number;
-    skipped: number;
-    errors: { row: number; message: string }[];
-    /** Rows that imported fine but took the task over its estimate (soft). */
-    warnings: { row: number; message: string }[];
-  }> {
-    const workbook = new ExcelJS.Workbook();
-    try {
-      if (file.originalname.toLowerCase().endsWith('.csv')) {
-        const stream = new Readable();
-        stream.push(file.buffer);
-        stream.push(null);
-        await workbook.csv.read(stream);
-      } else {
-        await (workbook.xlsx as any).load(file.buffer);
-      }
-    } catch {
-      throw new BadRequestException('Could not parse file. Please upload a valid .xlsx or .csv file.');
-    }
-
-    const worksheet = workbook.getWorksheet('Entries') ?? workbook.worksheets[0];
-    if (!worksheet) throw new BadRequestException('File contains no worksheets.');
-
-    const normalise = (s: unknown) => (s ?? '').toString().toLowerCase().replace(/[^a-z0-9]/g, '');
-    const aliases: Record<string, string> = {
-      date: 'date', project: 'project', task: 'task',
-      activity: 'activity', subactivity: 'subactivity',
-      hours: 'hours', hour: 'hours', minutes: 'minutes', minute: 'minutes',
-      description: 'description', notes: 'description',
-    };
-    const headerRow = worksheet.getRow(1).values as any[];
-    const colIndex: Record<string, number> = {};
-    headerRow.forEach((h, i) => {
-      if (!h) return;
-      const key = normalise(h);
-      colIndex[aliases[key] ?? key] = i;
-    });
-    for (const req of ['date', 'task', 'subactivity', 'hours']) {
-      if (colIndex[req] === undefined) throw new BadRequestException(`Missing required column "${req}".`);
-    }
-
-    const cell = (row: ExcelJS.Row, key: string): string => {
-      const idx = colIndex[key];
-      if (idx === undefined) return '';
-      const v = row.getCell(idx).value as any;
-      if (v == null) return '';
-      if (v instanceof Date) return v.toISOString().substring(0, 10);
-      if (typeof v === 'object' && 'text' in v) return String(v.text).trim();
-      if (typeof v === 'object' && 'result' in v) return String((v as any).result).trim();
-      return String(v).trim();
-    };
-
-    // Resolution maps keyed by the short id suffix the template embeds in each label.
-    const { projects, tasks, activitiesByType, subsByActivity, subActivities } =
-      await this.getBulkFillScope(user);
-    const taskByPrefix = new Map(tasks.map((t) => [t.id.slice(0, 8).toLowerCase(), t]));
-    const subByPrefix = new Map(subActivities.map((s) => [s.id.slice(0, 8).toLowerCase(), s.id]));
-    const parseIdSuffix = (raw: string): string | null => {
-      const m = raw.match(/\[([^\]]+)\]\s*$/);
-      return m ? m[1].trim().toLowerCase() : null;
-    };
-
-    // ── Name fallback ───────────────────────────────────────────────────────
-    // Rows pasted or typed in (rather than picked from the dropdown) lose the
-    // ` [id8]` tag. Fall back to matching the label text, but only when it is
-    // unambiguous — an ambiguous name is reported, never guessed.
-    const nameKey = (s: string) =>
-      s.replace(/\s*\[[^\]]+\]\s*$/, '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const projectNameById = new Map(projects.map((p) => [p.id, p.name ?? '']));
-
-    // A task is reachable by its full template label ("Title (Project)") and by its
-    // bare title; ids are deduped per key so one task never looks ambiguous.
-    const taskIdsByName = new Map<string, Set<string>>();
-    const taskById = new Map(tasks.map((t) => [t.id, t]));
-    for (const t of tasks) {
-      const projName = projectNameById.get(t.projectId) ?? '';
-      for (const label of [`${t.title}${projName ? ` (${projName})` : ''}`, t.title]) {
-        const k = nameKey(label);
-        if (!taskIdsByName.has(k)) taskIdsByName.set(k, new Set());
-        taskIdsByName.get(k)!.add(t.id);
-      }
-    }
-
-    type ScopeTask = (typeof tasks)[number];
-    const resolveTask = (raw: string): { task?: ScopeTask; error?: string } => {
-      const suffix = parseIdSuffix(raw);
-      if (suffix) {
-        const t = taskByPrefix.get(suffix);
-        return t
-          ? { task: t }
-          : { error: `Task "${raw}" not found or not assigned to you — re-download the template` };
-      }
-      const ids = [...(taskIdsByName.get(nameKey(raw)) ?? [])];
-      if (ids.length === 1) return { task: taskById.get(ids[0])! };
-      if (ids.length > 1)
-        return {
-          error: `Task "${raw}" matches ${ids.length} of your tasks — re-download the template and pick from the dropdown so the [id] tag is kept`,
-        };
-      return { error: `Task "${raw}" not found or not assigned to you — re-download the template` };
-    };
-
-    // Sub-Activity by name is scoped to the activities reachable from the task's
-    // task type, and narrowed further by the row's Activity cell when that resolves —
-    // sub-activity names repeat across activities, so the parent is what disambiguates.
-    const resolveSub = (
-      task: ScopeTask,
-      activityRaw: string,
-      subRaw: string,
-    ): { subId?: string; error?: string } => {
-      const suffix = parseIdSuffix(subRaw);
-      if (suffix) {
-        const id = subByPrefix.get(suffix);
-        return id
-          ? { subId: id }
-          : { error: `Sub-Activity "${subRaw}" not found or inactive — re-download the template` };
-      }
-
-      const reachable = task.typeId ? activitiesByType.get(task.typeId) ?? [] : [];
-      let candidates: { id: string; name: string }[];
-      if (!reachable.length) {
-        // Task has no task type → nothing to scope by; search the whole active master.
-        candidates = subActivities;
-      } else {
-        let acts = reachable;
-        if (activityRaw) {
-          const aSuffix = parseIdSuffix(activityRaw);
-          const narrowed = aSuffix
-            ? reachable.filter((a) => a.id.slice(0, 8).toLowerCase() === aSuffix)
-            : reachable.filter((a) => nameKey(a.name) === nameKey(activityRaw));
-          if (narrowed.length) acts = narrowed;
-        }
-        candidates = acts.flatMap((a) => subsByActivity.get(a.id) ?? []);
-      }
-
-      const target = nameKey(subRaw);
-      const hitIds = new Set(candidates.filter((s) => nameKey(s.name) === target).map((s) => s.id));
-      if (hitIds.size === 1) return { subId: [...hitIds][0] };
-      if (hitIds.size > 1)
-        return {
-          error: `Sub-Activity "${subRaw}" is ambiguous under Activity "${activityRaw || '—'}" — re-download the template and pick from the dropdown so the [id] tag is kept`,
-        };
-      return {
-        error: `Sub-Activity "${subRaw}" not found or inactive for this task — re-download the template`,
-      };
-    };
-
-    // One batch per upload. Every entry it creates and every week it newly creates
-    // are tagged with this id, so the upload can later be rolled back precisely.
-    const batch = await this.prisma.bulkUploadBatch.create({
-      data: { userId: user.id, uploadedById: user.id, fileName: file.originalname ?? null },
-      select: { id: true },
-    });
-
-    // Canonical calendar day (YYYY-MM-DD) of a raw date cell. The cell is already a
-    // date-only string; format() keeps the calendar day without any timezone shift.
-    const toYmd = (raw: string): string | null => {
-      const d = dayjs(raw);
-      return d.isValid() ? d.format('YYYY-MM-DD') : null;
-    };
-    // UTC midnight of a YYYY-MM-DD — the app's convention (matches the UI's
-    // `new Date('YYYY-MM-DD')`), independent of the server's timezone.
-    const utcDay = (ymd: string) => new Date(`${ymd}T00:00:00.000Z`);
-
-    // Resolve the weekly timesheet for a day. Reuse an existing week whose range
-    // CONTAINS the day (offset-independent, so we never duplicate a week the UI,
-    // a seed, or a prior upload already created); only create when none overlaps,
-    // computing the Monday in UTC to match the frontend's convention.
-    const weekCache = new Map<string, { id?: string; error?: string }>();
-    const resolveWeek = async (ymd: string): Promise<{ id?: string; error?: string }> => {
-      const day = utcDay(ymd);
-      const dow = day.getUTCDay(); // 0 = Sun … 6 = Sat
-      const monday = new Date(day);
-      monday.setUTCDate(day.getUTCDate() + (dow === 0 ? -6 : 1 - dow));
-      const key = monday.toISOString().slice(0, 10);
-      if (weekCache.has(key)) return weekCache.get(key)!;
-
-      let res: { id?: string; error?: string };
-      // Match an existing week for this calendar week regardless of the stored TZ
-      // offset: its startDate lands within ±2 days of the computed Monday (legacy /
-      // UI weeks are anchored at IST-midnight = the previous Sunday 18:30Z; weeks we
-      // create use Monday 00:00Z). ±2 days can't collide with an adjacent week (7d apart).
-      const lo = new Date(monday); lo.setUTCDate(monday.getUTCDate() - 2);
-      const hi = new Date(monday); hi.setUTCDate(monday.getUTCDate() + 2);
-      const existing = await this.prisma.timesheet.findFirst({
-        where: { userId: user.id, startDate: { gte: lo, lte: hi } },
-        orderBy: { startDate: 'asc' },
-        select: { id: true },
-      });
-      if (existing) {
-        // Reused, pre-existing week — NOT owned by this batch, so rollback never touches it.
-        res = { id: existing.id };
-      } else {
-        const sunday = new Date(monday);
-        sunday.setUTCDate(monday.getUTCDate() + 6);
-        try {
-          await this.assertWithinCreationWindow(monday.toISOString()); // admin backdated-days window
-          const created = await this.prisma.timesheet.create({
-            data: {
-              userId: user.id,
-              startDate: monday,
-              endDate: sunday,
-              status: TimesheetStatus.DRAFT,
-              bulkUploadBatchId: batch.id, // week created by this upload → removable on rollback
-            },
-            select: { id: true },
-          });
-          res = { id: created.id };
-        } catch (e: any) {
-          res = { error: e?.message ?? 'Could not create the weekly timesheet for this date' };
-        }
-      }
-      weekCache.set(key, res);
-      return res;
-    };
-
-    // ── Dedup: skip a row whose (date + task + description) already exists ──────
-    // Description is compared trimmed + case-insensitive. Seeded from existing DB
-    // entries across the upload's date span, then extended per successful insert so
-    // repeats within the same file are also caught.
-    const normDesc = (d: string | null | undefined) => (d ?? '').trim().toLowerCase();
-    const dedupKey = (ymd: string, taskId: string | null | undefined, desc: string | null | undefined) =>
-      `${ymd}|${taskId ?? ''}|${normDesc(desc)}`;
-
-    let minYmd: string | null = null;
-    let maxYmd: string | null = null;
-    for (let r = 2; r <= worksheet.rowCount; r++) {
-      const ymd = toYmd(cell(worksheet.getRow(r), 'date'));
-      if (!ymd) continue;
-      if (!minYmd || ymd < minYmd) minYmd = ymd;
-      if (!maxYmd || ymd > maxYmd) maxYmd = ymd;
-    }
-
-    const seen = new Set<string>();
-    if (minYmd && maxYmd) {
-      const upper = utcDay(maxYmd);
-      upper.setUTCDate(upper.getUTCDate() + 1); // exclusive upper bound (day after max)
-      const existingEntries = await this.prisma.timesheetEntry.findMany({
-        where: {
-          timesheet: { userId: user.id },
-          date: { gte: utcDay(minYmd), lt: upper },
-        },
-        select: { date: true, taskId: true, description: true },
-      });
-      for (const e of existingEntries) {
-        seen.add(dedupKey(e.date.toISOString().slice(0, 10), e.taskId, e.description));
-      }
-    }
-
-    const errors: { row: number; message: string }[] = [];
-    // Over-estimate warnings for rows that imported fine. Kept separate from
-    // `errors` so imported/skipped counts and the batch's error total stay
-    // truthful — and returned in the response only (BulkUploadBatch has no
-    // warnings column, and the history grid is about failures).
-    const warnings: { row: number; message: string }[] = [];
-    let imported = 0;
-    let skipped = 0;
-
-    for (let rowNum = 2; rowNum <= worksheet.rowCount; rowNum++) {
-      const row = worksheet.getRow(rowNum);
-      const dateRaw = cell(row, 'date');
-      const taskRaw = cell(row, 'task');
-      const activityRaw = cell(row, 'activity');
-      const subRaw = cell(row, 'subactivity');
-      const hoursRaw = cell(row, 'hours');
-      const minutesRaw = cell(row, 'minutes');
-      const description = cell(row, 'description');
-
-      // Silently skip fully blank rows.
-      if (!dateRaw && !taskRaw && !activityRaw && !subRaw && !hoursRaw && !minutesRaw && !description)
-        continue;
-
-      const rowErrors: string[] = [];
-
-      const ymd = toYmd(dateRaw);
-      if (!ymd) rowErrors.push('Invalid or missing Date');
-
-      let task: ScopeTask | undefined;
-      if (!taskRaw) rowErrors.push('Missing Task');
-      else {
-        const r = resolveTask(taskRaw);
-        task = r.task;
-        if (!task) rowErrors.push(r.error!);
-      }
-
-      // Sub-Activity resolution needs the task (it scopes the name fallback), so it
-      // only runs once the task resolved.
-      let subId: string | undefined;
-      if (!subRaw) rowErrors.push('Missing Sub-Activity');
-      else if (task) {
-        const r = resolveSub(task, activityRaw, subRaw);
-        subId = r.subId;
-        if (!subId) rowErrors.push(r.error!);
-      }
-
-      const hoursNum = Number(hoursRaw);
-      const minutesNum = minutesRaw ? Number(minutesRaw) : 0;
-      if (!hoursRaw && !minutesRaw) rowErrors.push('Missing Hours/Minutes');
-      if (hoursRaw && (!Number.isInteger(hoursNum) || hoursNum < 0 || hoursNum > 23))
-        rowErrors.push('Hours must be a whole number between 0 and 23');
-      if (minutesRaw && (!Number.isInteger(minutesNum) || minutesNum < 0 || minutesNum > 55 || minutesNum % 5 !== 0))
-        rowErrors.push('Minutes must be one of 0, 5, 10, …, 55');
-      const totalHours =
-        (Number.isFinite(hoursNum) ? hoursNum : 0) + (Number.isFinite(minutesNum) ? minutesNum : 0) / 60;
-      if (rowErrors.length === 0 && totalHours <= 0) rowErrors.push('Duration must be greater than 0');
-
-      if (rowErrors.length > 0) {
-        errors.push({ row: rowNum, message: rowErrors.join('; ') });
-        skipped++;
-        continue;
-      }
-
-      // Dedup on (date + task + description) — against existing DB entries and
-      // earlier rows in this file.
-      const key = dedupKey(ymd!, task!.id, description);
-      if (seen.has(key)) {
-        errors.push({ row: rowNum, message: 'Duplicate of an existing entry (same date, task & description) — skipped' });
-        skipped++;
-        continue;
-      }
-
-      const week = await resolveWeek(ymd!);
-      if (!week.id) {
-        errors.push({ row: rowNum, message: week.error! });
-        skipped++;
-        continue;
-      }
-
-      try {
-        const created = await this.addEntry(
-          week.id,
-          {
-            projectId: task!.projectId,
-            taskId: task!.id,
-            taskSubActivityMasterId: subId!,
-            date: `${ymd}T00:00:00.000Z`,
-            hours: totalHours,
-            description: description || undefined,
-            timeZone,
-          } as CreateTimesheetEntryDto,
-          user.role,
-          user.id,
-          batch.id, // tag the entry so it can be rolled back with the batch
-        );
-        if (created.effortWarning) {
-          warnings.push({ row: rowNum, message: created.effortWarning });
-        }
-        imported++;
-        seen.add(key); // only after a successful insert, so a failed row doesn't mask a later valid one
-      } catch (e: any) {
-        errors.push({ row: rowNum, message: e?.message ?? 'Failed to add entry' });
-        skipped++;
-      }
-    }
-
-    await this.prisma.bulkUploadBatch.update({
-      where: { id: batch.id },
-      data: { importedCount: imported, skippedCount: skipped, errorCount: errors.length, errors },
-    });
-
-    return { batchId: batch.id, imported, skipped, errors, warnings };
-  }
-
-  /** Most recent bulk uploads run by the current user (for the dialog's quick Undo list). */
-  listBulkUploads(user: { id: string; role: string }) {
-    return this.prisma.bulkUploadBatch.findMany({
-      where: { userId: user.id },
-      orderBy: { createdAt: 'desc' },
-      take: 20,
-      select: {
-        id: true,
-        fileName: true,
-        importedCount: true,
-        skippedCount: true,
-        status: true,
-        createdAt: true,
-        rolledBackAt: true,
-      },
-    });
-  }
-
-  /** Full, paginated bulk-upload history for the current user (for the View History grid). */
-  async listBulkUploadHistory(user: { id: string; role: string }, page = 1, pageSize = 10) {
-    const where = { userId: user.id };
-    const [data, total] = await this.prisma.$transaction([
-      this.prisma.bulkUploadBatch.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-        select: {
-          id: true,
-          fileName: true,
-          importedCount: true,
-          skippedCount: true,
-          errorCount: true,
-          status: true,
-          createdAt: true,
-          rolledBackAt: true,
-        },
-      }),
-      this.prisma.bulkUploadBatch.count({ where }),
-    ]);
-    return { data, total, page, pageSize };
-  }
-
-  /** Row-level errors for one bulk-upload batch (fetched on demand from the History grid). */
-  async getBulkUploadErrors(batchId: string, user: { id: string; role: string }) {
-    const batch = await this.prisma.bulkUploadBatch.findUnique({
-      where: { id: batchId },
-      select: { userId: true, errors: true },
-    });
-    if (!batch || batch.userId !== user.id) throw new NotFoundException('Bulk upload not found');
-    return { batchId, errors: (batch.errors as { row: number; message: string }[] | null) ?? [] };
-  }
-
-  /**
-   * Undo a bulk upload: delete ONLY the entries this batch created and any weekly
-   * timesheet it newly created that is now empty. Manual entries and pre-existing
-   * weeks are never touched (they carry no batch tag). Runs in a transaction.
-   */
-  async rollbackBulkUpload(batchId: string, user: { id: string; role: string }) {
-    const batch = await this.prisma.bulkUploadBatch.findUnique({ where: { id: batchId } });
-    if (!batch) throw new NotFoundException('Bulk upload not found');
-    if (batch.status === 'ROLLED_BACK') {
-      throw new BadRequestException('This upload has already been rolled back');
-    }
-
-    return this.prisma.$transaction(async (tx) => {
-      // 1. Remove the entries this batch created (manual entries are untagged → untouched).
-      //    Only from editable timesheets — never pull entries out of a submitted/approved one.
-      const deletedEntries = await tx.timesheetEntry.deleteMany({
-        where: {
-          bulkUploadBatchId: batchId,
-          timesheet: { status: { in: [TimesheetStatus.DRAFT, TimesheetStatus.REJECTED] } },
-        },
-      });
-
-      // 2. Remove weekly timesheets this batch created that are now empty — but never a
-      //    submitted/approved one, and never a pre-existing (reused) week.
-      const createdWeeks = await tx.timesheet.findMany({
-        where: { bulkUploadBatchId: batchId },
-        select: { id: true, status: true, _count: { select: { entries: true } } },
-      });
-      const removableWeekIds = createdWeeks
-        .filter((w) => w._count.entries === 0 && w.status === TimesheetStatus.DRAFT)
-        .map((w) => w.id);
-      let deletedTimesheets = 0;
-      if (removableWeekIds.length > 0) {
-        const r = await tx.timesheet.deleteMany({ where: { id: { in: removableWeekIds } } });
-        deletedTimesheets = r.count;
-      }
-
-      await tx.bulkUploadBatch.update({
-        where: { id: batchId },
-        data: { status: 'ROLLED_BACK', rolledBackAt: new Date() },
-      });
-
-      return { deletedEntries: deletedEntries.count, deletedTimesheets };
-    });
-  }
+  // Bulk Excel fill (template, upload, history, rollback) was removed from this service
+  // (finding S-02): no route used it. It remains in the backend.
 
   // ── Copy Previous Week ────────────────────────────────────────────────────
 
@@ -1984,7 +1249,40 @@ export class TimesheetsService {
     });
   }
 
-  async findOne(id: string) {
+  /**
+   * Hours on a timesheet may only be added or deleted by its owner or an admin
+   * (finding F-03). Approvers act through the approve / reject flow, not by editing.
+   */
+  private assertCanWriteTimesheet(
+    timesheet: { userId: string | null },
+    actor: { id: string; role: string },
+  ) {
+    if (actor.role === 'ADMIN') return;
+    if (!actor.id || timesheet.userId !== actor.id) {
+      throw new ForbiddenException('You can only change your own timesheet');
+    }
+  }
+
+  /**
+   * Read access (finding F-03): the owner, an admin, the assigned approver, or anyone whose
+   * WORKFORCE_TIMESHEET_VIEW data scope (TEAM / PROJECT / ALL) covers the owner.
+   */
+  private async assertCanViewTimesheet(
+    timesheet: { userId: string | null; approverId?: string | null },
+    actor: { id: string; role: string },
+  ) {
+    if (actor.role === 'ADMIN' || timesheet.userId === actor.id) return;
+    if (timesheet.approverId && timesheet.approverId === actor.id) return;
+
+    const scope = await this.scopeResolver.getDataScope(actor.role, 'WORKFORCE_TIMESHEET_VIEW');
+    const allowedIds = await this.scopeResolver.resolveAllowedUserIds(actor.id, scope);
+    if (allowedIds === null) return;
+    if (timesheet.userId && allowedIds.includes(timesheet.userId)) return;
+
+    throw new ForbiddenException('You do not have access to this timesheet');
+  }
+
+  async findOne(id: string, actor?: { id: string; role: string }) {
     const timesheet = await this.prisma.timesheet.findUnique({
       where: { id },
       include: {
@@ -2004,6 +1302,7 @@ export class TimesheetsService {
     });
 
     if (!timesheet) return null;
+    if (actor) await this.assertCanViewTimesheet(timesheet, actor);
 
     const dailyTotals: Record<string, number> = {};
     for (const entry of timesheet.entries) {
@@ -2014,12 +1313,13 @@ export class TimesheetsService {
     return { ...timesheet, dailyTotals };
   }
 
-  async removeEntry(entryId: string) {
+  async removeEntry(entryId: string, actor: { id: string; role: string }) {
     const entry = await this.prisma.timesheetEntry.findUnique({
       where: { id: entryId },
       include: { timesheet: true },
     });
     if (!entry) throw new NotFoundException(`Entry "${entryId}" not found`);
+    this.assertCanWriteTimesheet(entry.timesheet, actor);
     if (entry.timesheet.status !== TimesheetStatus.DRAFT && entry.timesheet.status !== TimesheetStatus.REJECTED) {
       throw new BadRequestException('Cannot delete entries from a submitted or approved timesheet');
     }

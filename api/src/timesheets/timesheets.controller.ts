@@ -17,25 +17,26 @@ export class TimesheetsController {
 
   @Post('weekly')
   @Permissions(Permission.WORKFORCE_TIMESHEET_CREATE)
-  getOrCreateWeekly(@Body() dto: CreateWeeklyTimesheetDto) {
-    return this.timesheetsService.getOrCreateWeekly(dto);
+  getOrCreateWeekly(@Body() dto: CreateWeeklyTimesheetDto, @CurrentUser() actor: any) {
+    // Always the caller's own timesheet (finding F-03).
+    return this.timesheetsService.getOrCreateWeekly(dto, actor.userId);
   }
 
   @Get(':id')
   @Permissions(Permission.WORKFORCE_TIMESHEET_VIEW)
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.timesheetsService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: any) {
+    return this.timesheetsService.findOne(id, { id: actor.userId, role: actor.role });
   }
 
   @Post(':id/entry')
   @Permissions(Permission.WORKFORCE_TIMESHEET_CREATE)
-  addEntry(@Param('id') id: string, @Body() entryDto: CreateTimesheetEntryDto, @CurrentUser() actor: any) {
+  addEntry(@Param('id', ParseUUIDPipe) id: string, @Body() entryDto: CreateTimesheetEntryDto, @CurrentUser() actor: any) {
     return this.timesheetsService.addEntry(id, entryDto, actor.role, actor.userId);
   }
 
   @Delete('entry/:entryId')
   @Permissions(Permission.WORKFORCE_TIMESHEET_CREATE)
-  removeEntry(@Param('entryId') entryId: string) {
-    return this.timesheetsService.removeEntry(entryId);
+  removeEntry(@Param('entryId', ParseUUIDPipe) entryId: string, @CurrentUser() actor: any) {
+    return this.timesheetsService.removeEntry(entryId, { id: actor.userId, role: actor.role });
   }
 }

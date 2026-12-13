@@ -4,7 +4,7 @@ import { Transform } from 'class-transformer';
 export class VerifyOtpDto {
   /**
    * Email address the OTP was sent to.
-   * @example "jane.doe@newel.com"
+   * @example "user@example.com"
    */
   @Transform(({ value }) => (typeof value === 'string' ? value.toLowerCase().trim() : value))
   @IsEmail()

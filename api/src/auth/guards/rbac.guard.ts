@@ -6,6 +6,9 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 
+// 403 messages deliberately do not name the caller's role or the roles / permissions a
+// route requires (finding F-12).
+
 @Injectable()
 export class RolesGuard implements CanActivate {
   constructor(private reflector: Reflector) {}
@@ -19,9 +22,7 @@ export class RolesGuard implements CanActivate {
 
     const { user } = context.switchToHttp().getRequest();
     if (!requiredRoles.some((role) => user?.role === role)) {
-      throw new ForbiddenException(
-        `Role '${user?.role}' does not have access. Required: ${requiredRoles.join(', ')}`,
-      );
+      throw new ForbiddenException('You do not have access to this resource');
     }
     return true;
   }
@@ -44,9 +45,7 @@ export class PermissionsGuard implements CanActivate {
       (p) => userPermissions.includes(p),
     );
     if (!hasPermission) {
-      throw new ForbiddenException(
-        `Missing required permission. Required one of: ${requiredPermissions.join(', ')}`,
-      );
+      throw new ForbiddenException('You do not have permission to perform this action');
     }
     return true;
   }

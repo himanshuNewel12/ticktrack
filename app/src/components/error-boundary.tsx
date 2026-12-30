@@ -19,7 +19,6 @@ export class ErrorBoundary extends Component<PropsWithChildren, ErrorBoundarySta
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[ErrorBoundary] render crash:", error, info.componentStack ?? "");
     void reportCrash("RENDER_CRASH", error, { fatal: true, componentStack: info.componentStack ?? undefined });
   }
 

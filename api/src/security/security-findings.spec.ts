@@ -4,6 +4,7 @@
  * authorisation decisions, not the database.
  */
 import 'reflect-metadata';
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret-test-secret-test-secret-1234';
 import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import * as bcrypt from 'bcrypt';
@@ -12,7 +13,9 @@ import { ListsService } from '../lists/lists.service';
 import { TasksService } from '../tasks/tasks.service';
 import { TimesheetsService } from '../timesheets/timesheets.service';
 import { AuthService, hashToken } from '../auth/auth.service';
-import { isLoginLocked, MAX_FAILED_LOGINS } from '../auth/lockout';
+import { LoginAttemptService, lockWindowMs, MAX_FAILED_LOGINS, MAX_FAILURES_PER_ACCOUNT } from '../auth/lockout';
+import { JWT_ISSUER } from '../auth/auth.config';
+import { JwtStrategy } from '../auth/strategies/jwt.strategy';
 import { TokenRevocationService } from '../auth/token-revocation.service';
 import { RolesGuard, PermissionsGuard } from '../auth/guards/rbac.guard';
 import { redactAndCap, redactSensitive, REDACTED, sanitizeLogText } from '../common/redact';
@@ -206,9 +209,12 @@ describe('F-04 credentials never reach stored logs', () => {
   });
 });
 
-describe('F-06 login lock-out and enumeration', () => {
+describe('F-06 / N-01 login lock-out and enumeration', () => {
   const role = { name: 'USER', permissions: [] };
-  const makeAuth = (user: any) => {
+  const hash = bcrypt.hashSync('right-password', 4);
+  const activeUser = { id: 'u', email: 'x@example.com', password: hash, isActive: true, failedAttempts: 0, role };
+
+  const makeAuth = (user: any, attempts = new LoginAttemptService()) => {
     const prisma: any = {
       user: { findUnique: jest.fn().mockResolvedValue(user), update: jest.fn().mockResolvedValue({}) },
     };
@@ -218,50 +224,82 @@ describe('F-06 login lock-out and enumeration', () => {
       {} as any,
       { invalidate: jest.fn() } as any,
       new TokenRevocationService(),
+      attempts,
+      { invalidate: jest.fn(), invalidateUser: jest.fn() } as any,
     );
-    return { prisma, service };
+    return { prisma, service, attempts };
   };
-  const hash = bcrypt.hashSync('right-password', 4);
 
   it('unknown e-mail, wrong password, inactive and locked all give the same 401', async () => {
-    const cases = [
-      null,
-      { id: 'u', password: hash, isActive: true, failedAttempts: 0, updatedAt: new Date(), role },
-      { id: 'u', password: hash, isActive: false, failedAttempts: 0, updatedAt: new Date(), role },
-      { id: 'u', password: hash, isActive: true, failedAttempts: MAX_FAILED_LOGINS, updatedAt: new Date(), role },
+    const locked = new LoginAttemptService();
+    for (let i = 0; i < MAX_FAILED_LOGINS; i++) locked.recordFailure('x@example.com', '1.1.1.1');
+    const cases: [any, LoginAttemptService][] = [
+      [null, new LoginAttemptService()],
+      [activeUser, new LoginAttemptService()],
+      [{ ...activeUser, isActive: false }, new LoginAttemptService()],
+      [activeUser, locked],
     ];
     const messages = new Set<string>();
-    for (const user of cases) {
-      const { service } = makeAuth(user);
-      const err = await service.validateUser('x@example.com', 'wrong').catch((e) => e);
+    for (const [user, attempts] of cases) {
+      const { service } = makeAuth(user, attempts);
+      const err = await service.validateUser('x@example.com', 'wrong', '1.1.1.1').catch((e) => e);
       expect(err).toBeInstanceOf(UnauthorizedException);
       messages.add(err.message);
     }
     expect(messages.size).toBe(1);
   });
 
-  it('a wrong password counts an attempt but never deactivates the account', async () => {
-    const { service, prisma } = makeAuth({
-      id: 'u', password: hash, isActive: true, failedAttempts: MAX_FAILED_LOGINS - 1, updatedAt: new Date(), role,
-    });
-    await expect(service.validateUser('x@example.com', 'wrong')).rejects.toBeInstanceOf(UnauthorizedException);
-    const data = prisma.user.update.mock.calls[0][0].data;
-    expect(data).toEqual({ failedAttempts: { increment: 1 } });
-    expect(data).not.toHaveProperty('isActive');
+  it('never writes failure counts to the shared failedAttempts column or deactivates', async () => {
+    const { service, prisma } = makeAuth(activeUser);
+    for (let i = 0; i < MAX_FAILED_LOGINS + 2; i++) {
+      await service.validateUser('x@example.com', 'wrong', '1.1.1.1').catch(() => undefined);
+    }
+    expect(prisma.user.update).not.toHaveBeenCalled();
   });
 
-  it('the lock expires after the lock window', () => {
-    const now = Date.now();
-    expect(isLoginLocked({ failedAttempts: MAX_FAILED_LOGINS, updatedAt: new Date(now - 60_000) }, now)).toBe(true);
-    expect(isLoginLocked({ failedAttempts: MAX_FAILED_LOGINS, updatedAt: new Date(now - 16 * 60_000) }, now)).toBe(false);
-    expect(isLoginLocked({ failedAttempts: 1, updatedAt: new Date(now) }, now)).toBe(false);
+  it('locks the account for the attacking address only, not for the owner elsewhere', async () => {
+    const { service } = makeAuth(activeUser);
+    for (let i = 0; i < MAX_FAILED_LOGINS; i++) {
+      await service.validateUser('x@example.com', 'wrong', '6.6.6.6').catch(() => undefined);
+    }
+    await expect(service.validateUser('x@example.com', 'right-password', '6.6.6.6')).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(service.validateUser('x@example.com', 'right-password', '10.0.0.5')).resolves.toMatchObject({ id: 'u' });
   });
 
-  it('a locked account cannot log in even with the right password', async () => {
-    const { service } = makeAuth({
-      id: 'u', password: hash, isActive: true, failedAttempts: MAX_FAILED_LOGINS, updatedAt: new Date(), role,
-    });
-    await expect(service.validateUser('x@example.com', 'right-password')).rejects.toBeInstanceOf(UnauthorizedException);
+  it('starts counting from zero when the lock ends', () => {
+    const attempts = new LoginAttemptService();
+    const t0 = Date.now();
+    for (let i = 0; i < MAX_FAILED_LOGINS; i++) attempts.recordFailure('a', 'ip', t0);
+    expect(attempts.isLocked('a', 'ip', t0 + 1000)).toBe(true);
+    const after = t0 + lockWindowMs() + 1000;
+    expect(attempts.isLocked('a', 'ip', after)).toBe(false);
+    attempts.recordFailure('a', 'ip', after); // one more wrong password after the lock
+    expect(attempts.isLocked('a', 'ip', after + 1000)).toBe(false);
+  });
+
+  it('failures from many addresses slow the account down but never lock it (R-02)', async () => {
+    const attempts = new LoginAttemptService();
+    const slept: number[] = [];
+    (attempts as any).sleep = (ms: number) => {
+      slept.push(ms);
+      return Promise.resolve();
+    };
+    const { service } = makeAuth(activeUser, attempts);
+    for (let i = 0; i < MAX_FAILURES_PER_ACCOUNT; i++) attempts.recordFailure('x@example.com', `10.0.${i}.1`);
+    expect(attempts.isLocked('x@example.com', '192.168.1.1')).toBe(false);
+    expect(attempts.accountDelayMs('x@example.com')).toBe(5000);
+    await expect(service.validateUser('x@example.com', 'right-password', '192.168.1.1')).resolves.toMatchObject({ id: 'u' });
+    expect(slept).toEqual([5000]);
+  });
+
+  it('the lock never rejects an existing session (JwtStrategy does not check it)', async () => {
+    const strategy = new JwtStrategy(
+      { get: jest.fn().mockResolvedValue({ id: 'u', email: 'e', isActive: true, passwordFingerprint: 'fp', role: 'USER', permissions: [] }) } as any,
+      new TokenRevocationService(),
+      { isActive: jest.fn().mockResolvedValue(true) } as any,
+    );
+    const req: any = { headers: { authorization: 'Bearer x' }, method: 'GET' };
+    await expect(strategy.validate(req, { sub: 'u', pwv: 'fp', sid: 's', iss: JWT_ISSUER })).resolves.toMatchObject({ userId: 'u' });
   });
 });
 

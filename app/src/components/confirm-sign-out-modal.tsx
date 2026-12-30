@@ -26,7 +26,7 @@ export function ConfirmSignOutModal({
   if (!visible) return null;
 
   return (
-    <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable style={styles.backdrop} onPress={onClose} testID="confirm-signout-backdrop">
         <Pressable style={styles.card} onPress={() => { /* trap */ }} testID="confirm-signout-card">
           <View style={styles.iconCircle}>

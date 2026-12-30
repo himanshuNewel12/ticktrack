@@ -29,6 +29,16 @@ export class QueryActivitiesDto {
   @IsDateString()
   to?: string;
 
+  /**
+   * Delta sync: only activities changed (or given a new history entry) after this
+   * instant. Pass back `meta.serverTime` from the previous response.
+   * @example "2026-12-22T09:30:00.000Z"
+   */
+  @ApiPropertyOptional({ description: 'Only activities changed after this ISO time (delta sync)' })
+  @IsOptional()
+  @IsDateString()
+  updatedSince?: string;
+
   @ApiPropertyOptional({ default: 1 })
   @IsOptional()
   @IsInt()

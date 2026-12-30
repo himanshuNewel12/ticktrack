@@ -14,6 +14,8 @@ import { makeStyles, useTheme } from "@/src/theme";
 import type { AssignableUser, LocalAttachment, TaskList, VoiceNote } from "@/src/types";
 import { parseTaskDate } from "@/src/utils/date-utils";
 import { enforceLetterLimit, MAX_LETTERS } from "@/src/utils/word-limit";
+import { parseQuickAdd } from "@/src/utils/quick-add-parser";
+import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 
 type LooseIconProps = { name: string; size: number; color?: ColorValue; style?: any };
 const Ionicons = BaseIonicons as unknown as ComponentType<LooseIconProps>;
@@ -68,6 +70,8 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { addTask, lists, addList, assignableUsers, user } = useApp();
+  // The open keyboard already covers the navigation bar, so its inset would only add a gap.
+  const keyboardHeight = useKeyboardHeight();
 
   const [title, setTitle] = useState("");
   const [notes, setNotes] = useState("");
@@ -94,6 +98,10 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
   const [informerIds, setInformerIds] = useState<string[]>([]);
   const [escalatorIds, setEscalatorIds] = useState<string[]>([]);
   const [moreOpen, setMoreOpen] = useState(false);
+  /** User turned off quick-add parsing for this task (keep the title exactly as typed). */
+  const [parseOff, setParseOff] = useState(false);
+  /** User picked assignees by hand, so parsed @mentions add to them instead of replacing the defaults. */
+  const [assigneesTouched, setAssigneesTouched] = useState(false);
 
   const hasInitializedRef = useRef(false);
 
@@ -108,11 +116,19 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
         setEscalatorIds([]);
         setAssignedById(null);
         setListId(defaultListId ?? lists.find((item) => item.system)?.id ?? lists[0]?.id ?? null);
+        setRemark(""); setFiles([]);
+        setParseOff(false); setAssigneesTouched(false);
       }
     } else {
       hasInitializedRef.current = false;
     }
   }, [kind, defaultDue, defaultListId, defaultAssigneeIds, lists]);
+
+  const parsed = useMemo(
+    () => parseQuickAdd(title, { users: assignableUsers, meId: user?.id ?? null }),
+    [title, assignableUsers, user?.id],
+  );
+  const useParsed = !parseOff && parsed.labels.length > 0;
 
   const assigneeLabel = useMemo(() => {
     if (assigneeIds.length === 0) return undefined;
@@ -156,12 +172,26 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
       Alert.alert("Description too long", `Description cannot exceed ${MAX_LETTERS} letters (currently ${notes.length} letters).`);
       return;
     }
+    // Typed values ("tomorrow 4pm !high @ravi") win over the toolbar defaults.
+    const p = useParsed ? parsed : null;
+    const finalTitle = (p?.title ?? title).trim();
+    // A repeat typed without a date ("standup every weekday") starts today.
+    const finalDate = p?.date ?? dueDate ?? (p?.recurrence ? format(new Date(), "yyyy-MM-dd") : null);
+    const finalTime = p?.time ?? (p?.date && p.date !== dueDate ? null : dueTime);
+    const finalPriority = p?.priority ?? priority;
+    const finalRecurrence = p?.recurrence ?? recurrence;
+    const finalAssigneeIds = p?.assigneeIds.length
+      ? assigneesTouched ? Array.from(new Set([...assigneeIds, ...p.assigneeIds])) : p.assigneeIds
+      : assigneeIds;
     setSyncing(true);
     try {
-      const effectiveTime = dueTime ?? getSmartDefaultTime(dueDate);
-      const dueIso = dueDate ? `${dueDate}T${effectiveTime}:00` : null;
+      const effectiveTime = finalTime ?? getSmartDefaultTime(finalDate);
+      const dueIso = finalDate ? `${finalDate}T${effectiveTime}:00` : null;
+      const recurrence = finalRecurrence;
+      const priority = finalPriority;
+      const assigneeIds = finalAssigneeIds;
       await addTask({
-        title: title.trim(),
+        title: finalTitle,
         notes,
         ...(remark.trim() && recurrence === "none" ? { remark: remark.trim() } : {}),
         ...(files.length && recurrence === "none" ? { attachments: files } : {}),
@@ -191,24 +221,43 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
   const dueLabel = dueDate ? formatDuePill(dueDate, dueTime) : null;
 
   return (
-    <Modal visible transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.backdrop} testID="composer-backdrop">
         <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "padding"}
-          keyboardVerticalOffset={Platform.OS === "android" ? 0 : 0}
-          style={styles.avoider}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={[styles.avoider, Platform.OS === "android" && { marginBottom: keyboardHeight }]}
           pointerEvents="box-none"
         >
-          <Pressable onPress={() => { /* trap */ }} style={[styles.sheet, { paddingBottom: insets.bottom + 8 }]} testID="composer-sheet">
+          <Pressable onPress={() => { /* trap */ }} style={[styles.sheet, { paddingBottom: keyboardHeight ? 8 : insets.bottom + 8 }]} testID="composer-sheet">
             <TextInput
               testID="composer-title"
               ref={titleInputRef}
               value={title}
               onChangeText={setTitle}
-              placeholder={kind === "voice" ? "What did you say?" : "What needs your attention?"}
+              placeholder={kind === "voice" ? "What did you say?" : "Add a task"}
               placeholderTextColor={colors.muted}
               style={styles.titleInput}
             />
+            {parsed.labels.length > 0 ? (
+              <View style={styles.parseRow} testID="composer-parsed">
+                <Ionicons name="sparkles" size={13} color={parseOff ? colors.muted : colors.brandPrimary} />
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: 6, alignItems: "center" }}>
+                  {parsed.labels.map((l, i) => (
+                    <View key={`${l.kind}-${i}`} style={[styles.parseChip, parseOff && styles.parseChipOff]}>
+                      <Text style={[styles.parseChipText, parseOff && styles.parseChipTextOff]}>{l.text}</Text>
+                    </View>
+                  ))}
+                </ScrollView>
+                <Pressable
+                  testID="composer-parse-toggle"
+                  hitSlop={8}
+                  onPress={() => setParseOff((v) => !v)}
+                  accessibilityLabel={parseOff ? "Use detected details" : "Keep title as typed"}
+                >
+                  <Text style={styles.parseToggle}>{parseOff ? "Use" : "Ignore"}</Text>
+                </Pressable>
+              </View>
+            ) : null}
             <View style={styles.descriptionRow}>
               <TextInput
                 testID="composer-notes"
@@ -372,7 +421,7 @@ export function TaskComposer({ kind, onClose, defaultDue, defaultListId, default
 
       <PriorityPopup visible={priorityOpen} current={priority} onSelect={(value) => setPriority(value)} onClose={() => setPriorityOpen(false)} />
       <ListPopup visible={listOpen} lists={lists} currentId={listId} onSelect={(id) => setListId(id)} onCreate={async (name) => { const created = await addList({ name, emoji: "📁" }); setListId(created.id); }} onClose={() => setListOpen(false)} />
-      <AssigneeModal visible={assigneeOpen} assignableUsers={assignableUsers} selectedIds={assigneeIds} onSelect={(ids) => setAssigneeIds(ids)} informerIds={informerIds} escalatorIds={escalatorIds} onSelectInformers={setInformerIds} onSelectEscalators={setEscalatorIds} onClose={() => setAssigneeOpen(false)} />
+      <AssigneeModal visible={assigneeOpen} assignableUsers={assignableUsers} selectedIds={assigneeIds} onSelect={(ids) => { setAssigneeIds(ids); setAssigneesTouched(true); }} informerIds={informerIds} escalatorIds={escalatorIds} onSelectInformers={setInformerIds} onSelectEscalators={setEscalatorIds} onClose={() => setAssigneeOpen(false)} />
       <AssigneeModal
         visible={assignedByOpen}
         title="Assigned By"
@@ -487,7 +536,7 @@ function TimePickerModal({
   }, [visible, currentTime]);
 
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onCancel}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onCancel}>
       <View style={styles.timeModalBackdrop}>
         <Pressable onPress={onCancel} style={StyleSheet.absoluteFill} />
         <View style={styles.timeModalCard} testID="time-picker-modal">
@@ -645,7 +694,7 @@ export function DatePickerSheet({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <View style={styles.backdropDark}>
         {/* Backdrop is a sibling, not a parent: a Pressable ancestor competes with the ScrollView for touches and breaks scrolling from the clock. */}
         <Pressable onPress={onClose} style={StyleSheet.absoluteFill} />
@@ -864,7 +913,7 @@ export function PriorityPopup({ visible, current, onSelect, onClose }: { visible
   const styles = useStyles();
   const { colors } = useTheme();
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.popupBackdrop}>
         <Pressable onPress={() => { /* trap */ }} style={styles.popupCard} testID="priority-popup">
           {PRIORITY_OPTIONS.map((option) => {
@@ -918,7 +967,7 @@ function ListPopup({ visible, lists, currentId, onSelect, onCreate, onClose }: {
 
   return (
     <>
-      <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+      <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
         <Pressable onPress={onClose} style={styles.popupBackdrop}>
           <Pressable onPress={() => { /* trap */ }} style={styles.popupCard} testID="list-popup">
             <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false}>
@@ -1025,26 +1074,7 @@ export function AssigneeModal({
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
-
-  useEffect(() => {
-    const showSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-      (e) => {
-        setKeyboardHeight(e.endCoordinates.height);
-      }
-    );
-    const hideSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
-      () => {
-        setKeyboardHeight(0);
-      }
-    );
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, []);
+  const keyboardHeight = useKeyboardHeight();
 
   const maxDialogHeight = Math.max(
     220,
@@ -1189,11 +1219,13 @@ export function AssigneeModal({
       transparent
       animationType="fade"
       statusBarTranslucent
+      navigationBarTranslucent
       onRequestClose={onClose}
     >
       <Pressable
         onPress={onClose}
-        style={styles.assigneeBackdrop}
+        // While searching, sit just above the keyboard instead of floating mid-screen.
+        style={[styles.assigneeBackdrop, keyboardHeight > 0 && { justifyContent: "flex-end" }]}
         onLayout={(e) => setBackdropHeight(e.nativeEvent.layout.height)}
       >
         <Pressable
@@ -1426,7 +1458,7 @@ function MorePopup({
   const styles = useStyles();
   const { colors } = useTheme();
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.popupBackdrop}>
         <Pressable onPress={() => { /* trap */ }} style={[styles.popupCard, { minWidth: 260 }]} testID="more-popup">
           <Text style={styles.popupSection}>Reminder</Text>
@@ -1492,6 +1524,12 @@ function MorePopup({
 }
 
 const useStyles = makeStyles((colors) => ({
+  parseRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
+  parseChip: { backgroundColor: colors.brandTertiary, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 3 },
+  parseChipOff: { backgroundColor: colors.surfaceSecondary },
+  parseChipText: { color: colors.brandPrimary, fontSize: 12, fontWeight: "600" },
+  parseChipTextOff: { color: colors.muted, textDecorationLine: "line-through" },
+  parseToggle: { color: colors.muted, fontSize: 12, fontWeight: "600" },
   backdrop: { flex: 1, backgroundColor: "rgba(20,22,30,0.35)", justifyContent: "flex-end" },
   avoider: { width: "100%", justifyContent: "flex-end" },
   sheet: { backgroundColor: colors.surface, borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 16, paddingTop: 16 },

@@ -1,3 +1,4 @@
+import compression from 'compression';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Logger, ValidationPipe, VersioningType } from '@nestjs/common';
@@ -6,11 +7,16 @@ import { AppModule } from './app.module';
 import { buildSwaggerConfig } from './swagger.config';
 import { SensitiveDataInterceptor } from './common/interceptors/sensitive-data.interceptor';
 import { requestContext } from './common/request-context';
-import { assertAuthSecrets } from './auth/auth.config';
+import { assertAuthSecrets, assertSessionSettings } from './auth/auth.config';
+import { createPreParseRateLimit } from './common/pre-parse-rate-limit';
+import { bodyParserErrorHandler } from './common/body-parser-errors';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 
 const logger = new Logger('Bootstrap');
+
+/** Largest JSON / form body accepted; larger bodies get 413 (finding N-02). */
+const MAX_BODY_SIZE = '256kb';
 
 /**
  * Which proxies may set X-Forwarded-For (finding F-09). TRUST_PROXY accepts the Express
@@ -40,6 +46,7 @@ function swaggerEnabled(): boolean {
 
 async function bootstrap() {
   assertAuthSecrets(logger);
+  assertSessionSettings();
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
   const isProduction = process.env.NODE_ENV === 'production';
@@ -48,8 +55,14 @@ async function bootstrap() {
 
   // Helmet first, so every response (Swagger included) carries the security headers.
   app.use(helmet({ crossOriginResourcePolicy: false }));
-  app.useBodyParser('json', { limit: '256kb' });
-  app.useBodyParser('urlencoded', { limit: '256kb', extended: true });
+  // Gzip JSON responses: task lists shrink to a fraction of their size over mobile data.
+  app.use(compression({ threshold: 1024 }));
+  // Limit per address before any body is parsed, so malformed / oversized bodies are
+  // throttled too (finding N-02).
+  app.use(createPreParseRateLimit());
+  app.useBodyParser('json', { limit: MAX_BODY_SIZE });
+  app.useBodyParser('urlencoded', { limit: MAX_BODY_SIZE, extended: true });
+  app.use(bodyParserErrorHandler);
   app.use(cookieParser());
 
   // Per-request AsyncLocalStorage context for userId propagation to Prisma middleware

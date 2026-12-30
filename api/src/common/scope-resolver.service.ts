@@ -24,11 +24,14 @@ export class ScopeResolverService {
           where: { id: actorId },
           select: { departmentId: true },
         });
+        // No department means no department colleagues. Without this guard the filter
+        // `departmentId: undefined` is dropped and every user is returned (finding N-05).
+        if (!actor?.departmentId) return [actorId];
         const deptUsers = await this.prisma.user.findMany({
-          where: { departmentId: actor?.departmentId ?? undefined },
+          where: { departmentId: actor.departmentId },
           select: { id: true },
         });
-        return deptUsers.map(u => u.id);
+        return [...new Set([actorId, ...deptUsers.map(u => u.id)])];
       }
 
       case DataScope.PROJECT: {

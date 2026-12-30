@@ -16,7 +16,7 @@ function getHostIp(): string | null {
   return null;
 }
 
-const DEFAULT_REMOTE_URL = "https://ticktrack-api.neweltechnologies.com/api/v1";
+const DEFAULT_REMOTE_URL = "https://newelplanner-revamp-api-prod.neweltechnologies.in/api/v1";
 
 function resolveBaseUrl(): string {
   const rawUrl = (
@@ -65,10 +65,6 @@ function resolveBaseUrl(): string {
 }
 
 const baseUrl = resolveBaseUrl();
-if (__DEV__) {
-  console.log("[TickTrack API] Target URL:", baseUrl);
-}
-
 /** Error for a non-2xx response; `status` lets callers tell a rejection (401/403) from a network blip. */
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number) {
@@ -148,10 +144,6 @@ export async function api<T>(path: string, options: RequestInit = {}, token?: st
     ? `${baseUrl}${normalizedPath}`
     : `${baseUrl}/api/v1${normalizedPath}`;
 
-  if (__DEV__) {
-    console.log(`[TickTrack API] -> ${options.method || "GET"} ${targetUrl}`);
-  }
-
   const executeFetch = () =>
     fetch(targetUrl, {
       ...options,
@@ -200,9 +192,6 @@ export async function api<T>(path: string, options: RequestInit = {}, token?: st
     const message = Array.isArray(body.message)
       ? body.message.join(", ")
       : (body.message || body.detail || body.error || "Something went wrong. Please try again.");
-    if (__DEV__) {
-      console.warn(`[TickTrack API Error] ${options.method || "GET"} ${targetUrl} (${status}):`, message);
-    }
     throw new ApiError(message, status);
   }
 
@@ -275,14 +264,12 @@ export async function uploadFile(file: { uri: string; name: string; mimeType?: s
       body: form,
     });
   } catch (err: any) {
-    console.error("[uploadFile] network error", { url: buildUrl("/files/upload"), file, error: err?.message, err });
     throw new Error(`Could not upload the file: ${err?.message || "network error"} (${buildUrl("/files/upload")})`);
   }
   const raw = await res.text().catch(() => "");
   let body: any = {};
   try { body = JSON.parse(raw); } catch {}
   if (!res.ok) {
-    console.error("[uploadFile] server error", { url: buildUrl("/files/upload"), status: res.status, response: raw });
     const message = Array.isArray(body.message) ? body.message.join(", ") : body.message;
     throw new Error(`Could not upload the file (HTTP ${res.status}): ${message || raw.slice(0, 200) || "no response body"}`);
   }

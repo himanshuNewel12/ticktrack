@@ -4,9 +4,11 @@ import { StyleSheet, View } from "react-native";
 import { useApp } from "@/src/app-context";
 import { OfflineBanner } from "@/src/components/offline-banner";
 import { FloatingTabBar } from "@/src/components/floating-tab-bar";
+import { useDailyDigest } from "@/src/features/digest/daily-digest";
 
 export default function TabLayout() {
-  const { token, loading } = useApp();
+  const { token, loading, tasks, user } = useApp();
+  useDailyDigest(tasks, user, loading);
 
   useEffect(() => {
     if (!loading && !token) {
@@ -26,8 +28,6 @@ export default function TabLayout() {
         <Tabs.Screen name="search" options={{ title: "Search" }} />
         <Tabs.Screen name="settings" options={{ title: "Settings" }} />
         <Tabs.Screen name="today" options={{ href: null }} />
-        <Tabs.Screen name="focus" options={{ href: null }} />
-        <Tabs.Screen name="habits" options={{ href: null }} />
       </Tabs>
     </View>
   );

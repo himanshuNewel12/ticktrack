@@ -18,6 +18,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useApp } from "@/src/app-context";
 import { makeStyles, useTheme } from "@/src/theme";
 import { playPopSound } from "@/src/utils/sound";
+import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 
 type LooseIconProps = { name: string; size: number; color?: ColorValue; style?: any };
 const Ionicons = BaseIonicons as unknown as ComponentType<LooseIconProps>;
@@ -51,6 +52,7 @@ export function ClockWidget({ variant = "header", style, onClose }: ClockWidgetP
   const styles = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardHeight();
   const { todayAttendance, attendanceLoading, checkIn, checkOut, refresh } = useApp();
 
   const [checkInModal, setCheckInModal] = useState(false);
@@ -436,9 +438,10 @@ export function ClockWidget({ variant = "header", style, onClose }: ClockWidgetP
           animationType="fade"
           transparent
           statusBarTranslucent
+          navigationBarTranslucent
           onRequestClose={() => setCheckInModal(false)}
         >
-          <Pressable onPress={() => setCheckInModal(false)} style={styles.modalBackdrop}>
+          <Pressable onPress={() => setCheckInModal(false)} style={[styles.modalBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight + 16 }]}>
             <Pressable onPress={() => {}} style={styles.modalCard}>
               <View style={styles.modalHeader}>
                 <View style={styles.modalIconBoxIn}>
@@ -520,9 +523,10 @@ export function ClockWidget({ variant = "header", style, onClose }: ClockWidgetP
           animationType="fade"
           transparent
           statusBarTranslucent
+          navigationBarTranslucent
           onRequestClose={() => setCheckOutModal(false)}
         >
-          <Pressable onPress={() => setCheckOutModal(false)} style={styles.modalBackdrop}>
+          <Pressable onPress={() => setCheckOutModal(false)} style={[styles.modalBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight + 16 }]}>
             <Pressable onPress={() => {}} style={styles.modalCard}>
               <View style={styles.modalHeader}>
                 <View style={styles.modalIconBoxOut}>
@@ -585,6 +589,7 @@ export function ClockWidget({ variant = "header", style, onClose }: ClockWidgetP
           animationType="fade"
           transparent
           statusBarTranslucent
+          navigationBarTranslucent
           onRequestClose={() => setDetailsModal(false)}
         >
           <Pressable onPress={() => setDetailsModal(false)} style={styles.modalBackdrop}>

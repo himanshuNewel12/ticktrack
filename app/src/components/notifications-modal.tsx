@@ -240,7 +240,7 @@ export function NotificationsModal({ visible, onClose, onSelectTask }: Props) {
   if (!visible) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={close}>
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={close}>
       <Pressable onPress={close} style={styles.backdrop}>
         <Pressable
           onPress={() => { /* trap */ }}

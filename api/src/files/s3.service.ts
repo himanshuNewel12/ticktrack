@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { contentTypeForKey, detectAllowedType } from './file-types';
+import { consumeUploadQuota } from '../common/upload-quota';
 
 function envMegabytes(name: string, fallback: number): number {
   const value = Number(process.env[name]);
@@ -27,17 +28,11 @@ export function uploadLimits() {
 /** Every object this service writes or serves lives under this prefix. */
 export const USER_FILES_PREFIX = 'users/';
 
-/**
- * Daily upload allowance per user, from FILE_UPLOAD_DAILY_MB (default 500). Tracked in
- * memory, so it resets on restart; it bounds abuse rather than metering storage.
- */
-const dailyQuotaBytes = () => Math.floor(envMegabytes('FILE_UPLOAD_DAILY_MB', 500) * 1024 * 1024);
 
 @Injectable()
 export class S3Service {
   private readonly client: S3Client;
   private readonly bucket: string;
-  private readonly usage = new Map<string, { day: string; bytes: number }>();
 
   constructor(config: ConfigService) {
     this.bucket = config.get<string>('AWS_S3_BUCKET') || '';
@@ -60,7 +55,7 @@ export class S3Service {
     const contentType = detectAllowedType(file.originalname, file.buffer);
     if (!contentType) throw new BadRequestException('This file type is not allowed');
 
-    this.consumeQuota(userId, file.size);
+    consumeUploadQuota(userId, file.size);
 
     const safeName = file.originalname.replace(/[^\w.\- ]+/g, '_').slice(-120);
     const key = `${folder}/${randomUUID()}-${safeName}`;
@@ -102,16 +97,5 @@ export class S3Service {
 
   async delete(key: string) {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
-  }
-
-  private consumeQuota(userId: string, bytes: number) {
-    const day = new Date().toISOString().slice(0, 10);
-    const entry = this.usage.get(userId);
-    const used = entry && entry.day === day ? entry.bytes : 0;
-    if (used + bytes > dailyQuotaBytes()) {
-      throw new BadRequestException('Daily upload limit reached. Please try again tomorrow.');
-    }
-    if (this.usage.size > 10_000) this.usage.clear();
-    this.usage.set(userId, { day, bytes: used + bytes });
   }
 }

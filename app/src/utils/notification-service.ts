@@ -15,6 +15,9 @@ if (!isExpoGo) {
     if (Notifications && typeof Notifications.setNotificationHandler === "function") {
       Notifications.setNotificationHandler({
         handleNotification: async () => ({
+          // Show assignments/updates as a banner even while the app is open.
+          shouldShowBanner: true,
+          shouldShowList: true,
           shouldShowAlert: true,
           shouldPlaySound: true,
           shouldSetBadge: true,
@@ -102,12 +105,7 @@ export async function requestNotificationPermissions(): Promise<boolean> {
  */
 export async function registerForPushNotificationsAsync(): Promise<string | null> {
   if (Platform.OS === "web" || isExpoGo) {
-    if (isExpoGo) {
-      console.log(
-        "[PushNotifications] Expo Go does not support remote push notifications in SDK 53+. " +
-        "Remote push notifications will activate in development / standalone builds."
-      );
-    }
+    // Expo Go (SDK 53+) has no remote push; it works in development and store builds.
     return null;
   }
 
@@ -138,8 +136,7 @@ export async function registerForPushNotificationsAsync(): Promise<string | null
 
     const pushToken = tokenResponse?.data;
     return pushToken || null;
-  } catch (error) {
-    console.warn("Could not register for push notifications:", error);
+  } catch {
     return null;
   }
 }
@@ -277,8 +274,8 @@ export async function scheduleTaskNotification(task: Task): Promise<string[] | n
       }
 
       return scheduledIds.length > 0 ? scheduledIds : null;
-    } catch (err) {
-      console.warn("Failed to schedule notification:", err);
+    } catch {
+      // Reminder not scheduled; the next sync tries again.
     }
 
     return null;
@@ -379,6 +376,41 @@ export async function cancelAllTaskNotifications(): Promise<void> {
   try {
     if (Notifications.cancelAllScheduledNotificationsAsync) {
       await Notifications.cancelAllScheduledNotificationsAsync();
+    }
+  } catch {}
+}
+
+/**
+ * Schedules a one-off local notification tagged with `kind` (not a taskId, so the task
+ * reminder sync never touches it). Any earlier notification of the same kind is replaced.
+ */
+export async function scheduleKindNotification(
+  kind: string,
+  at: Date,
+  content: { title: string; body: string; data?: Record<string, unknown> },
+): Promise<string | null> {
+  if (Platform.OS === "web" || !Notifications) return null;
+  if (at.getTime() <= Date.now()) return null;
+  try {
+    await cancelKindNotifications(kind);
+    return await Notifications.scheduleNotificationAsync({
+      content: { title: content.title, body: content.body, sound: "default", data: { ...content.data, kind } },
+      trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: at, channelId: "task-reminders" },
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Cancels scheduled notifications created by scheduleKindNotification with this `kind`. */
+export async function cancelKindNotifications(kind: string): Promise<void> {
+  if (Platform.OS === "web" || !Notifications) return;
+  try {
+    const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+    for (const item of scheduled) {
+      if (item.content?.data?.kind === kind) {
+        await Notifications.cancelScheduledNotificationAsync(item.identifier);
+      }
     }
   } catch {}
 }

@@ -144,7 +144,7 @@ function Welcome() {
               <Text style={styles.eyebrow}>A calmer way to get things done</Text>
               <Text style={styles.title}>Your day, with room to breathe.</Text>
               <Text style={styles.subtitle}>
-                Tasks, habits, and focus time in one bright workspace built for momentum.
+                Tasks and timesheets in one bright workspace built for momentum.
               </Text>
             </View>
           </ScrollView>

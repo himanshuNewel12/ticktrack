@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import { addDays, format, startOfWeek } from "date-fns";
 import { router } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -22,6 +22,7 @@ import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 import { api } from "@/src/api";
 import { useApp } from "@/src/app-context";
 import { makeStyles, useTheme } from "@/src/theme";
+import { storage } from "@/src/utils/storage";
 
 /**
  * Fill today's timesheet — nothing else. Mirrors the web entry form's rules:
@@ -68,6 +69,13 @@ function deviceTimeZone(): string | undefined {
   }
 }
 
+/** Remembers the last project → task → activity so the next entry starts filled in. */
+const LAST_PICK_KEY = "ticktrack.timesheet.lastPick.v1";
+type LastPick = { projectId: string; taskId?: string | null; activityId?: string | null; subActivityId?: string | null };
+
+/** Rounds to the 15-minute grid the server accepts (15 min – 4 h). */
+const toEntryMinutes = (m: number) => Math.min(MAX_MINUTES, Math.max(STEP_MINUTES, Math.round(m / STEP_MINUTES) * STEP_MINUTES));
+
 function formatDuration(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = Math.round(minutes % 60);
@@ -79,7 +87,7 @@ export default function TimesheetScreen() {
   const styles = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const { token, user } = useApp();
+  const { token, user, tasks: myTasks } = useApp();
 
   const today = useMemo(() => new Date(), []);
   const todayKey = format(today, "yyyy-MM-dd");
@@ -103,6 +111,7 @@ export default function TimesheetScreen() {
   const [subActivityId, setSubActivityId] = useState<string | null>(null);
   const [minutes, setMinutes] = useState(60);
   const [description, setDescription] = useState("");
+  const [workedMinutes, setWorkedMinutes] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [picker, setPicker] = useState<"project" | "task" | "subtask" | "activity" | "subActivity" | null>(null);
 
@@ -128,7 +137,7 @@ export default function TimesheetScreen() {
         api<Timesheet>(`/timesheets/${week.id}`, {}, token),
         api<Project[]>("/projects", {}, token).catch(() => [] as Project[]),
         api<TaskType[]>("/task-type-master", {}, token).catch(() => [] as TaskType[]),
-        api<{ attendance?: { checkIn?: string | null } | null }>(
+        api<{ attendance?: { checkIn?: string | null; checkOut?: string | null } | null }>(
           `/attendance/summary?date=${todayKey}${deviceTimeZone() ? `&timeZone=${encodeURIComponent(deviceTimeZone()!)}` : ""}`,
           {},
           token
@@ -142,6 +151,9 @@ export default function TimesheetScreen() {
       setTaskTypes((Array.isArray(tree) ? tree : []).filter((t) => t.isActive));
       // null = unknown (no attendance permission) — the server still enforces it on save.
       setCheckedIn(summary ? Boolean(summary.attendance?.checkIn) : null);
+      const inAt = summary?.attendance?.checkIn ? new Date(summary.attendance.checkIn).getTime() : NaN;
+      const outAt = summary?.attendance?.checkOut ? new Date(summary.attendance.checkOut).getTime() : Date.now();
+      setWorkedMinutes(Number.isFinite(inAt) ? Math.max(0, Math.round((outAt - inAt) / 60000)) : null);
     } catch (err: any) {
       setLoadError(err?.message || "Could not load your timesheet.");
     }
@@ -160,6 +172,30 @@ export default function TimesheetScreen() {
       clearTimeout(timer);
     };
   }, [loadAll]);
+
+  // ── Start from the last project/task/activity used ──
+  const restore = useRef<LastPick | null>(null);
+  const restoredProject = useRef(false);
+  const projectIdRef = useRef(projectId);
+  useEffect(() => {
+    projectIdRef.current = projectId;
+  }, [projectId]);
+  useEffect(() => {
+    if (restoredProject.current || loading || projects.length === 0) return;
+    restoredProject.current = true;
+    void storage.getItem(LAST_PICK_KEY, null).then((raw) => {
+      if (typeof raw !== "string") return;
+      try {
+        const last = JSON.parse(raw) as LastPick;
+        // Skip if the user already picked a project while this was loading.
+        if (projectIdRef.current || !last?.projectId || !projects.some((p) => p.id === last.projectId)) return;
+        restore.current = last;
+        setTasks([]);
+        setTasksLoading(true);
+        setProjectId(last.projectId);
+      } catch {}
+    });
+  }, [loading, projects]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -211,6 +247,20 @@ export default function TimesheetScreen() {
       subtasksByTask: byTask,
     };
   }, [tasks]);
+
+  // Once the remembered project's tasks arrive, reselect the remembered task and activity.
+  useEffect(() => {
+    const last = restore.current;
+    if (!last || tasksLoading || projectId !== last.projectId) return;
+    restore.current = null;
+    if (!last.taskId || !tasks.some((t) => t.id === last.taskId && t.status !== DONE_TASK_STATUS)) return;
+    setTaskId(last.taskId);
+    const type = taskTypes.find((tt) => tt.id === tasks.find((t) => t.id === last.taskId)?.taskTypeMasterId);
+    const act = type?.activities.find((a) => a.id === last.activityId && a.isActive);
+    if (!act) return;
+    setActivityId(act.id);
+    if (act.subActivities.some((x) => x.id === last.subActivityId && x.isActive)) setSubActivityId(last.subActivityId ?? null);
+  }, [tasks, tasksLoading, projectId, taskTypes]);
 
   const selectedTask = tasks.find((t) => t.id === taskId) ?? null;
   const subtaskOptions = (taskId ? subtasksByTask.get(taskId) ?? [] : []).map((t) => ({ id: t.id, label: t.title }));
@@ -282,9 +332,11 @@ export default function TimesheetScreen() {
         },
         token
       );
-      // Keep project/task so another entry on the same work is quick; reset the rest.
-      setActivityId(null);
-      setSubActivityId(null);
+      if (projectId) {
+        const pick: LastPick = { projectId, taskId, activityId, subActivityId };
+        void storage.setItem(LAST_PICK_KEY, JSON.stringify(pick));
+      }
+      // Keep project/task/activity so another entry on the same work is quick; reset the rest.
       setDescription("");
       setMinutes(60);
       await loadAll();
@@ -333,6 +385,19 @@ export default function TimesheetScreen() {
   })();
 
   const projectName = projects.find((p) => p.id === projectId)?.name;
+  // ── Suggestions: tasks finished today that aren't in the timesheet yet ──
+  const suggestions = useMemo(() => {
+    const out: { key: string; title: string; minutes: number }[] = [];
+    const loggedText = todaysEntries.map((e) => (e.description ?? "").toLowerCase()).join("\n");
+    for (const t of myTasks) {
+      if (!t.completed || !t.completedAt || String(t.completedAt).slice(0, 10) !== todayKey) continue;
+      if (loggedText.includes(t.title.toLowerCase())) continue;
+      out.push({ key: `d:${t.id}`, title: t.title, minutes: 30 });
+    }
+    return out.slice(0, 8);
+  }, [myTasks, todayKey, todaysEntries]);
+  const unloggedWork = workedMinutes !== null ? Math.max(0, workedMinutes - loggedMinutes) : null;
+
   const taskLabel = taskOptions.find((t) => t.id === taskId)?.label;
   const subtaskLabel = subtaskOptions.find((t) => t.id === subtaskId)?.label;
 
@@ -376,6 +441,42 @@ export default function TimesheetScreen() {
               <Banner icon="lock-closed-outline" color={colors.muted} text={`This week's timesheet is ${timesheet?.status.toLowerCase()}, so entries can't be added or removed.`} styles={styles} />
             ) : checkedIn === false ? (
               <Banner icon="alert-circle-outline" color={colors.warning} text="Please clock in before filling the timesheet." styles={styles} />
+            ) : null}
+
+            {workedMinutes !== null && workedMinutes > 0 ? (
+              <View style={styles.workedRow} testID="ts-worked">
+                <Text style={styles.workedText}>
+                  Clocked in {formatDuration(workedMinutes)} · logged {formatDuration(loggedMinutes)}
+                </Text>
+                {unloggedWork && unloggedWork >= STEP_MINUTES ? (
+                  <Text style={[styles.workedText, { color: colors.warning, fontWeight: "600" }]}>{formatDuration(unloggedWork)} not logged</Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {!locked && suggestions.length > 0 ? (
+              <View style={styles.suggestCard} testID="ts-suggestions">
+                <Text style={styles.cardTitle}>Suggested from today</Text>
+                <Text style={styles.hint}>Tap one to fill in the time and description, then pick the project and activity.</Text>
+                {suggestions.map((sg) => {
+                  const on = description === sg.title && minutes === toEntryMinutes(sg.minutes);
+                  return (
+                    <Pressable
+                      key={sg.key}
+                      testID={`ts-suggest-${sg.key}`}
+                      onPress={() => {
+                        setDescription(sg.title);
+                        setMinutes(toEntryMinutes(sg.minutes));
+                      }}
+                      style={[styles.suggestRow, on && styles.suggestRowOn]}
+                    >
+                      <Ionicons name="checkmark-done-outline" size={17} color={colors.brandPrimary} />
+                      <Text style={styles.suggestTitle} numberOfLines={1}>{sg.title}</Text>
+                      <Text style={styles.suggestMeta}>done</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             ) : null}
 
             {!locked ? (
@@ -585,7 +686,7 @@ function PickerSheet({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={close}>
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={close}>
       <View style={[styles.sheetOverlay, { paddingBottom: keyboardHeight }]}>
         <Pressable style={StyleSheetAbsolute} onPress={close} />
         <View style={[styles.sheet, { paddingBottom: keyboardHeight ? 12 : insets.bottom + 12 }]}>
@@ -630,6 +731,13 @@ function PickerSheet({
 const StyleSheetAbsolute = { position: "absolute" as const, top: 0, left: 0, right: 0, bottom: 0 };
 
 const useStyles = makeStyles((colors) => ({
+  workedRow: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6, marginBottom: 12, paddingHorizontal: 2 },
+  workedText: { color: colors.onSurfaceSecondary, fontSize: 13 },
+  suggestCard: { backgroundColor: colors.surfaceSecondary, borderRadius: 16, padding: 14, marginBottom: 16 },
+  suggestRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 44, paddingHorizontal: 10, borderRadius: 12, marginTop: 8, backgroundColor: colors.surface },
+  suggestRowOn: { backgroundColor: colors.brandTertiary },
+  suggestTitle: { flex: 1, color: colors.onSurface, fontSize: 14 },
+  suggestMeta: { color: colors.muted, fontSize: 12, fontWeight: "600" },
   screen: { flex: 1, backgroundColor: colors.surface },
   header: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10 },
   backBtn: { padding: 4 },

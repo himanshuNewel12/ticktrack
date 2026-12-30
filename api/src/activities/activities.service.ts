@@ -399,10 +399,21 @@ export class ActivitiesService {
   }
 
   private async paginate(baseWhere: any, query: QueryActivitiesDto, actorId: string) {
-    const { status, search, from, to, page = 1, limit = 6 } = query;
+    const { status, search, from, to, updatedSince, page = 1, limit = 6 } = query;
     const skip = (page - 1) * limit;
+    // Taken before querying, so a change made during the query is caught by the next delta.
+    const serverTime = new Date();
 
     const where: any = { ...baseWhere };
+    if (updatedSince) {
+      const since = dayjs(updatedSince);
+      if (!since.isValid()) throw new BadRequestException('Invalid updatedSince');
+      // Some flows add history rows without touching the activity row, so match on those too.
+      where.AND = [
+        ...(where.AND ?? []),
+        { OR: [{ updatedAt: { gt: since.toDate() } }, { actions: { some: { createdAt: { gt: since.toDate() } } } }] },
+      ];
+    }
     if (status) where.status = status;
     if (search?.trim()) where.name = { contains: search.trim(), mode: 'insensitive' };
 
@@ -434,7 +445,7 @@ export class ActivitiesService {
 
     return {
       data: data.map(activity => this.format(activity, actorId)),
-      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit), serverTime: serverTime.toISOString() },
     };
   }
 
@@ -549,8 +560,18 @@ export class ActivitiesService {
 
   async update(id: string, dto: UpdateActivityDto, actor: Actor) {
     if (dto.description !== undefined) this.validateWordLimit(dto.description, 'Description');
-    const activity = await this.loadActivityForAction(id, actor);
+    // Editing is for the creator, the "assigned by" person or an admin; assignees can only
+    // complete, reopen, postpone and comment (finding R-04).
+    const activity = await this.loadOwnedActivity(id, actor);
     this.assertPending(activity);
+    const changesPeople =
+      dto.assigneeIds !== undefined ||
+      dto.watcherIds !== undefined ||
+      dto.escalatorIds !== undefined ||
+      (dto.assignedById !== undefined && (dto.assignedById || null) !== activity.assignedById);
+    if (changesPeople && activity.createdById !== actor.id && actor.role !== 'ADMIN') {
+      throw new ForbiddenException('Only the creator of an activity can change who is on it');
+    }
 
     const startAtRaw = dto.startAt ?? activity.startAt.toISOString();
     const endAtRaw = dto.endAt ?? activity.endAt.toISOString();
@@ -844,6 +865,13 @@ export class ActivitiesService {
   async updateStatus(id: string, dto: UpdateActivityStatusDto, actor: Actor) {
     this.validateWordLimit(dto.remarks, 'Remarks');
     const activity = await this.loadActivityForAction(id, actor);
+    // Cancelling, or reopening a cancelled activity, is an owner action, also through this
+    // route (finding R-04).
+    const isOwner =
+      activity.createdById === actor.id || activity.assignedById === actor.id || actor.role === 'ADMIN';
+    if (!isOwner && (dto.status === ActivityStatus.CANCELLED || activity.status === ActivityStatus.CANCELLED)) {
+      throw new ForbiddenException('Only the creator of an activity can cancel or reopen it');
+    }
 
     if (activity.status === dto.status) {
       if (dto.remarks?.trim()) {

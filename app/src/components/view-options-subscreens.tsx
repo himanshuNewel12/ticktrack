@@ -14,6 +14,7 @@ import { Ionicons as BaseIonicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "@/src/theme";
+import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 
 type LooseIconProps = { name: string; size: number; color?: string };
 const Ionicons = BaseIonicons as unknown as ComponentType<LooseIconProps>;
@@ -149,6 +150,8 @@ export function CustomColorPickerModal({
   onClose: () => void;
 }) {
   const { colors } = useTheme();
+  const keyboardHeight = useKeyboardHeight();
+  const insets = useSafeAreaInsets();
   const initialRgb = hexToRgb(initialHex || "#FFFFFF");
   const [r, setR] = useState(initialRgb.r);
   const [g, setG] = useState(initialRgb.g);
@@ -187,9 +190,9 @@ export function CustomColorPickerModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.modalBackdrop}>
-        <Pressable onPress={() => {}} style={[styles.bottomSheetCard, { backgroundColor: colors.surface }]}>
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
+      <Pressable onPress={onClose} style={[styles.modalBackdrop, { paddingBottom: keyboardHeight }]}>
+        <Pressable onPress={() => {}} style={[styles.bottomSheetCard, { backgroundColor: colors.surface, paddingBottom: keyboardHeight ? 20 : insets.bottom + 20 }]}>
           <Text style={[styles.modalTitle, { color: colors.onSurface }]}>Custom Color</Text>
 
           {/* Red Slider */}

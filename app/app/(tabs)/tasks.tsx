@@ -1,21 +1,19 @@
-import { Ionicons as BaseIonicons } from "@expo/vector-icons";
-import { addDays, formatDistanceToNow, isBefore, isSameDay, parseISO, startOfDay, format } from "date-fns";
+import { addDays, format } from "date-fns";
 import { router } from "expo-router";
 import { FollowingView } from "@/src/components/following-view";
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import { ActivityIndicator, Alert, Animated, ColorValue, Image, Modal, PanResponder, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, Share, Switch, TextInput } from "react-native";
+import * as Haptics from "expo-haptics";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, BackHandler, Modal, Pressable, RefreshControl, ScrollView, Text, View, Share } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-const isImageUri = (url?: string | null) => {
-  if (!url) return false;
-  return url.startsWith("file://") || url.startsWith("http://") || url.startsWith("https://") || url.startsWith("data:");
-};
 
-import * as Haptics from "expo-haptics";
 import { SkeletonTaskList } from "@/src/components/skeleton-task-card";
 import { useTabAddAction } from "@/src/components/tab-add-action";
-// import { ClockWidget } from "@/src/components/clock-widget"; // clock-in disabled
-import { TaskComposer, type ComposerKind } from "@/src/components/task-composer";
+import { ClockWidget } from "@/src/components/clock-widget";
+import { AssigneeModal, TaskComposer, type ComposerKind } from "@/src/components/task-composer";
+import { setOpenTaskListener } from "@/src/features/tasks/open-task";
+import { RescheduleSheet, type RescheduleRequest } from "@/src/features/tasks/reschedule-sheet";
+import { BulkActionBar, reportBulkResult, runBulk, SelectionHeader } from "@/src/features/tasks/bulk-actions";
 import { ConfirmDeleteModal } from "@/src/components/confirm-delete-modal";
 import { ConfirmSignOutModal } from "@/src/components/confirm-sign-out-modal";
 import { TaskDetailModal } from "@/src/components/task-detail-modal";
@@ -23,54 +21,17 @@ import { TaskEditModal } from "@/src/components/task-edit-modal";
 import { NotificationsModal } from "@/src/components/notifications-modal";
 import { PostponeActivityModal } from "@/src/components/postpone-activity-modal";
 import { useApp } from "@/src/app-context";
-import { makeStyles, useTheme } from "@/src/theme";
-import type { Reminder, Task, TaskList } from "@/src/types";
+import { useTheme } from "@/src/theme";
+import type { Task } from "@/src/types";
 import { playPopSound } from "@/src/utils/sound";
 import { parseTaskDate, getTaskTimestamp, getUpcomingTaskTimestamp, formatTaskDueDateDisplay } from "@/src/utils/date-utils";
+import { Ionicons, SMART_LISTS, getTaskAssigneeIds, EXPANDED_PAGE, type SmartKey, type Selection } from "@/src/features/tasks/shared";
+import { isTaskInSmartWindow, SCOPE_SMART_KEYS, isTaskOverdue, isTaskForToday, isTaskForNext7Days, isTaskCompletedToday, filterActiveTasks, filterCompletedTasks } from "@/src/features/tasks/task-filters";
+import { useStyles } from "@/src/features/tasks/styles";
+import { EmptyState, ReminderCard, EscalationRow, TaskRow } from "@/src/features/tasks/task-rows";
+import { DrawerSheet, MenuSheet } from "@/src/features/tasks/drawer";
+import { EmployeeSearchModal, TaskFilterModal, TaskViewOptionsModal, TaskArrangeModal } from "@/src/features/tasks/task-modals";
 
-type LooseIconProps = { name: string; size: number; color?: ColorValue; style?: any };
-const Ionicons = BaseIonicons as unknown as ComponentType<LooseIconProps>;
-
-const REMINDER_LABELS: Record<string, string> = {
-  on_due: "At due time",
-  "1_hour_before": "1 hour before",
-  "1_day_before": "1 day before",
-  "3_days_before": "3 days before",
-};
-const PRIORITY_LABELS: Record<string, string> = { low: "Low", medium: "Medium", high: "High" };
-
-type SmartKey = "today" | "tomorrow" | "next7" | "all" | "recurring" | "completed";
-type SmartList = { key: SmartKey; label: string; icon: string; hint: string; empty: { title: string; copy: string } };
-
-const SMART_LISTS: SmartList[] = [
-  { key: "today", label: "Today", icon: "sunny-outline", hint: "Due today & overdue", empty: { title: "You're all clear for today", copy: "Enjoy the calm or capture a fresh idea." } },
-  { key: "tomorrow", label: "Tomorrow", icon: "partly-sunny-outline", hint: "Due tomorrow", empty: { title: "Nothing lined up tomorrow", copy: "A soft landing awaits." } },
-  { key: "next7", label: "Next 7 Days", icon: "calendar-outline", hint: "Due in the next week", empty: { title: "A gentle week ahead", copy: "Plan what matters when you're ready." } },
-  { key: "completed", label: "Completed", icon: "checkmark-done-outline", hint: "Recently finished", empty: { title: "No wins yet", copy: "Every finished task will land here." } },
-];
-
-type Selection = { kind: "smart"; key: SmartKey } | { kind: "list"; id: string };
-
-const getTaskAssigneeIds = (t: Task): string[] => {
-  const ids = new Set<string>();
-  if (Array.isArray(t.assigneeIds)) {
-    for (const id of t.assigneeIds) {
-      if (id) ids.add(String(id));
-    }
-  }
-  if (Array.isArray(t.assignees)) {
-    for (const a of t.assignees) {
-      const aid = a?.id ?? (a as any)?.userId;
-      if (aid) ids.add(String(aid));
-    }
-  }
-  if (t.assigneeId) ids.add(String(t.assigneeId));
-  if (t.assignee_id) ids.add(String(t.assignee_id));
-  if (t.assignee?.id) ids.add(String(t.assignee.id));
-  return Array.from(ids);
-};
-
-const EXPANDED_PAGE = 30;
 
 export default function TasksScreen() {
   const styles = useStyles();
@@ -195,6 +156,11 @@ export default function TasksScreen() {
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const detailTask = useMemo(() => tasks.find((t) => t.id === detailTaskId) ?? null, [tasks, detailTaskId]);
   const setDetailTask = useCallback((t: Task | null) => setDetailTaskId(t ? t.id : null), []);
+  // A tapped push notification opens its task here (it shows once the task is in the list).
+  useEffect(() => {
+    setOpenTaskListener((id) => setDetailTaskId(id));
+    return () => setOpenTaskListener(null);
+  }, []);
   const canDeleteTask = useCallback(
     (t: Task) =>
       Boolean(
@@ -281,13 +247,9 @@ export default function TasksScreen() {
     [user?.id, selectedOtherAssignee, hasOtherAssignee]
   );
 
-  const otherAssignees = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; count: number }>();
-    for (const t of tasks) {
-      if (t.completed) continue;
-      if (!isTaskInSmartWindow(t, selection)) continue;
-      if (!hasOtherAssignee(t)) continue;
-
+  /** The people other than me that a task is assigned to (falls back to its creator). */
+  const getOtherAssigneesOfTask = useCallback(
+    (t: Task): { id: string; name: string }[] => {
       const assignedList: { id: string; name: string }[] = [];
       const seenForThisTask = new Set<string>();
 
@@ -333,7 +295,38 @@ export default function TasksScreen() {
         assignedList.push({ id: t.createdById, name: creatorName });
       }
 
-      for (const a of assignedList) {
+      return assignedList;
+    },
+    [user?.id, user?.name, assignableUsers]
+  );
+
+  /** Initials of a task's other assignees, e.g. "SM" or "SM, HS", shown in Other → All. */
+  const getAssigneeInitials = useCallback(
+    (t: Task): string | undefined => {
+      const list = getOtherAssigneesOfTask(t);
+      if (list.length === 0) return undefined;
+      const initials = list.map((a) => {
+        const words = a.name.replace(/@.*$/, "").split(/[\s._-]+/).filter(Boolean);
+        if (words.length === 0) return "?";
+        const first = words[0][0] ?? "";
+        const last = words.length > 1 ? words[words.length - 1][0] ?? "" : words[0][1] ?? "";
+        return (first + last).toUpperCase();
+      });
+      return initials.length > 2 ? `${initials.slice(0, 2).join(", ")} +${initials.length - 2}` : initials.join(", ");
+    },
+    [getOtherAssigneesOfTask]
+  );
+
+  const showAssigneeInitials = canSeeOtherTasks && allDatesScope === "other" && !selectedOtherAssignee;
+
+  const otherAssignees = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>();
+    for (const t of tasks) {
+      if (t.completed) continue;
+      if (!isTaskInSmartWindow(t, selection)) continue;
+      if (!hasOtherAssignee(t)) continue;
+
+      for (const a of getOtherAssigneesOfTask(t)) {
         const existing = map.get(a.id);
         if (existing) {
           existing.count++;
@@ -343,7 +336,7 @@ export default function TasksScreen() {
       }
     }
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [tasks, user?.id, user?.name, assignableUsers, selection, hasOtherAssignee]);
+  }, [tasks, selection, hasOtherAssignee, getOtherAssigneesOfTask]);
 
   const activeListDoc = selection.kind === "list" ? lists.find((item) => item.id === selection.id) : null;
   const activeSmart = selection.kind === "smart" ? SMART_LISTS.find((item) => item.key === selection.key) : null;
@@ -656,26 +649,118 @@ export default function TasksScreen() {
     router.replace("/");
   };
 
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [reschedule, setReschedule] = useState<RescheduleRequest | null>(null);
+  const askRescheduleDate = (title: string, message: string, onPick: (date: string) => void) =>
+    setReschedule({ title, message, onPick });
+
+  /** Moves every overdue task to a chosen date in one go. */
   const handlePressPostponeOverdue = () => {
     if (overdueTasks.length === 0) return;
-    Alert.alert(
-      "Postpone Overdue",
-      `Postpone ${overdueTasks.length} overdue ${overdueTasks.length === 1 ? "task" : "tasks"} to today?`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Postpone to Today",
-          onPress: async () => {
-            const todayStr = format(new Date(), "yyyy-MM-dd");
-            for (const t of overdueTasks) {
-              await postponeTask(t, { endDate: todayStr });
-            }
-            await refresh();
-          },
-        },
-      ]
+    const targets = [...overdueTasks];
+    askRescheduleDate(
+      "Reschedule overdue",
+      `Move ${targets.length} overdue ${targets.length === 1 ? "task" : "tasks"} to:`,
+      async (date) => {
+        setBulkBusy(true);
+        try {
+          const result = await runBulk(targets, (t) => postponeTask(t, { endDate: date }));
+          await refresh();
+          reportBulkResult("rescheduled", result);
+        } finally {
+          setBulkBusy(false);
+        }
+      },
     );
   };
+
+  // ── Multi-select (long-press a task) ──────────────────────
+  // Tied to the current list: switching lists drops the selection.
+  const [bulkSelection, setBulkSelection] = useState<{ key: string; ids: string[] }>({ key: "", ids: [] });
+  const selectedIds = useMemo(
+    () => (bulkSelection.key === selectionKey ? bulkSelection.ids : []),
+    [bulkSelection, selectionKey],
+  );
+  const selectionMode = selectedIds.length > 0;
+  const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+
+  const selectableTasks = useMemo(() => {
+    const isToday = selection.kind === "smart" && selection.key === "today";
+    const pool = isToday ? [...overdueTasks, ...todayTasks] : activeTasks;
+    return Array.from(new Map(pool.map((t) => [t.id, t])).values());
+  }, [selection, overdueTasks, todayTasks, activeTasks]);
+  const selectedTasks = useMemo(() => {
+    const set = new Set(selectedIds);
+    return tasks.filter((t) => set.has(t.id));
+  }, [tasks, selectedIds]);
+
+  const toggleSelected = useCallback((task: Task) => {
+    setBulkSelection((cur) => {
+      const ids = cur.key === selectionKey ? cur.ids : [];
+      return { key: selectionKey, ids: ids.includes(task.id) ? ids.filter((id) => id !== task.id) : [...ids, task.id] };
+    });
+  }, [selectionKey]);
+  const clearSelection = useCallback(() => setBulkSelection({ key: "", ids: [] }), []);
+
+  useEffect(() => {
+    if (!selectionMode) return undefined;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      clearSelection();
+      return true;
+    });
+    return () => sub.remove();
+  }, [selectionMode, clearSelection]);
+
+  const runOnSelection = async (action: string, pick: (t: Task) => boolean, fn: (t: Task) => Promise<unknown>, reload = false) => {
+    const targets = selectedTasks.filter(pick);
+    const skipped = selectedTasks.filter((t) => !pick(t));
+    if (!targets.length) {
+      Alert.alert("Nothing to do", `None of the selected tasks can be ${action}.`);
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const result = await runBulk(targets, fn);
+      if (reload) await refresh();
+      reportBulkResult(action, { ok: result.ok, failed: [...result.failed, ...skipped] });
+      clearSelection();
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const bulkComplete = () => {
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    void runOnSelection("completed", (t) => !t.completed, (t) => toggleTask(t));
+  };
+  const bulkReschedule = () =>
+    askRescheduleDate("Reschedule", `Move ${selectedTasks.length} selected ${selectedTasks.length === 1 ? "task" : "tasks"} to:`, (date) =>
+      void runOnSelection("rescheduled", (t) => !t.completed, (t) => postponeTask(t, { endDate: date }), true),
+    );
+  const bulkDelete = () => {
+    const deletable = selectedTasks.filter(canDeleteTask);
+    if (!deletable.length) {
+      Alert.alert("Can't delete", "You can only delete tasks you created or assigned.");
+      return;
+    }
+    const skippedNote = deletable.length < selectedTasks.length ? `\n\n${selectedTasks.length - deletable.length} selected task(s) you didn't create will be left as they are.` : "";
+    Alert.alert(`Delete ${deletable.length} ${deletable.length === 1 ? "task" : "tasks"}?`, `This can't be undone.${skippedNote}`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => void runOnSelection("deleted", canDeleteTask, (t) => deleteTask(t.id)) },
+    ]);
+  };
+  const bulkReassign = (ids: string[]) => {
+    if (!ids.length) return;
+    void runOnSelection("reassigned", (t) => !t.completed && canDeleteTask(t), (t) => editTask(t, { assigneeIds: ids }), true);
+  };
+
+  /** Props every TaskRow needs for multi-select. */
+  const selectProps = (task: Task) => ({
+    selectionMode,
+    selected: selectedIds.includes(task.id),
+    onLongPress: toggleSelected,
+    onSelect: toggleSelected,
+  });
 
   const handleToggleTask = (task: Task, remarks?: string) => {
     const isCompleting = !task.completed;
@@ -743,8 +828,7 @@ export default function TasksScreen() {
       }}
       onSelectList={(id) => { setShowFollowing(false); setSelection({ kind: "list", id }); setDrawer(false); }}
       onDeleteList={(id, name) => handleDeleteList(id, name)}
-      onNavigateFocus={() => { setDrawer(false); router.push("/(tabs)/focus"); }}
-      onNavigateHabits={() => { setDrawer(false); router.push("/(tabs)/habits"); }}
+      onNavigateInsights={() => { setDrawer(false); router.push("/insights"); }}
       onNavigateFollowing={() => { setDrawer(false); setShowFollowing(true); }}
       onClose={() => setDrawer(false)}
       styles={styles}
@@ -815,6 +899,21 @@ export default function TasksScreen() {
 
   return (
     <View style={styles.screen}>
+      {selectionMode ? (
+        <View style={{ paddingTop: insets.top, backgroundColor: colors.brandTertiary }}>
+          <SelectionHeader
+            count={selectedIds.length}
+            allSelected={selectableTasks.length > 0 && selectableTasks.every((t) => selectedIds.includes(t.id))}
+            onCancel={clearSelection}
+            onSelectAll={() => {
+              const all = selectableTasks.every((t) => selectedIds.includes(t.id));
+              setBulkSelection({ key: selectionKey, ids: all ? [] : selectableTasks.map((t) => t.id) });
+            }}
+            styles={styles}
+            colors={colors}
+          />
+        </View>
+      ) : (
       <View style={[styles.headerBar, { paddingTop: insets.top + 6 }]}>
         <Pressable testID="open-drawer" onPress={() => setDrawer(true)} style={styles.iconButton}>
           <Ionicons name="menu" size={24} color={colors.onSurface} />
@@ -844,7 +943,7 @@ export default function TasksScreen() {
             color={refreshing ? colors.brandPrimary : colors.onSurface}
           />
         </Pressable>
-        {/* Clock in / out header button — disabled for now
+        {/* Clock in / out header button */}
         <Pressable
           testID="open-clock-btn"
           onPress={() => setClockModal(true)}
@@ -894,7 +993,6 @@ export default function TasksScreen() {
             />
           ) : null}
         </Pressable>
-        */}
         <Pressable
           testID="open-notifications-btn"
           onPress={() => setNotificationsModal(true)}
@@ -914,6 +1012,7 @@ export default function TasksScreen() {
           <Ionicons name="ellipsis-vertical" size={22} color={colors.onSurface} />
         </Pressable>
       </View>
+      )}
 
       {/* Scope Selector inside All Dates: Assigned to me | Other (ADMIN and TL only) */}
       {canSeeOtherTasks && selection.kind === "smart" && SCOPE_SMART_KEYS.includes(selection.key) ? (
@@ -1147,10 +1246,12 @@ export default function TasksScreen() {
                     <Pressable
                       testID="postpone-all-overdue"
                       onPress={handlePressPostponeOverdue}
+                      disabled={bulkBusy}
                       hitSlop={8}
-                      style={styles.postponeButton}
+                      style={[styles.postponeButton, bulkBusy && { opacity: 0.5 }]}
+                      accessibilityLabel="Reschedule all overdue tasks"
                     >
-                      <Text style={styles.postponeButtonText}>Postpone</Text>
+                      <Text style={styles.postponeButtonText}>{bulkBusy ? "Moving…" : "Reschedule all"}</Text>
                     </Pressable>
                     <Text style={styles.simpleSectionCount}>{overdueTasks.length}</Text>
                     <Ionicons
@@ -1167,6 +1268,8 @@ export default function TasksScreen() {
                       <TaskRow
                         key={task.id}
                         task={task}
+                        {...selectProps(task)}
+                        assigneeInitials={showAssigneeInitials ? getAssigneeInitials(task) : undefined}
                         canDelete={canDeleteTask(task)}
                         onPress={(t) => setDetailTask(t)}
                         onToggle={() => handleToggleTask(task)}
@@ -1241,6 +1344,8 @@ export default function TasksScreen() {
                           <TaskRow
                             key={task.id}
                             task={task}
+                            {...selectProps(task)}
+                            assigneeInitials={showAssigneeInitials ? getAssigneeInitials(task) : undefined}
                             canDelete={canDeleteTask(task)}
                             onPress={(t) => setDetailTask(t)}
                             onToggle={() => handleToggleTask(task)}
@@ -1316,6 +1421,8 @@ export default function TasksScreen() {
                           <TaskRow
                             key={task.id}
                             task={task}
+                            {...selectProps(task)}
+                            assigneeInitials={showAssigneeInitials ? getAssigneeInitials(task) : undefined}
                             canDelete={canDeleteTask(task)}
                             onPress={(t) => setDetailTask(t)}
                             onToggle={() => handleToggleTask(task)}
@@ -1371,6 +1478,8 @@ export default function TasksScreen() {
                     <TaskRow
                       key={task.id}
                       task={task}
+                      {...selectProps(task)}
+                      assigneeInitials={showAssigneeInitials ? getAssigneeInitials(task) : undefined}
                       canDelete={canDeleteTask(task)}
                       onPress={(t) => setDetailTask(t)}
                       onToggle={() => handleToggleTask(task)}
@@ -1424,7 +1533,30 @@ export default function TasksScreen() {
       </ScrollView>
 
       {/* Undo Banner on Bottom Left */}
-      {toast.visible && toast.taskId ? (
+      {selectionMode ? (
+        <BulkActionBar
+          count={selectedIds.length}
+          busy={bulkBusy}
+          onComplete={bulkComplete}
+          onReschedule={bulkReschedule}
+          onReassign={() => setBulkAssignOpen(true)}
+          onDelete={bulkDelete}
+          bottomInset={insets.bottom + 78}
+          styles={styles}
+          colors={colors}
+        />
+      ) : null}
+      <RescheduleSheet request={reschedule} onClose={() => setReschedule(null)} />
+      <AssigneeModal
+        visible={bulkAssignOpen}
+        title={`Reassign ${selectedIds.length} ${selectedIds.length === 1 ? "task" : "tasks"}`}
+        assignableUsers={assignableUsers}
+        selectedIds={[]}
+        onSelect={bulkReassign}
+        onClose={() => setBulkAssignOpen(false)}
+      />
+
+      {!selectionMode && toast.visible && toast.taskId ? (
         <View style={[styles.undoToast, { bottom: insets.bottom + 70 }]}>
           <Ionicons name="checkmark-circle" size={18} color={colors.success} />
           <Text style={styles.undoToastText} numberOfLines={1}>
@@ -1586,13 +1718,14 @@ export default function TasksScreen() {
           setDetailTask(task);
         }}
       />
-      {/* Clock in / out modal — disabled for now
+      {/* Clock in / out modal */}
       {clockModal && (
         <Modal
           visible={clockModal}
           animationType="fade"
           transparent
           statusBarTranslucent
+          navigationBarTranslucent
           onRequestClose={() => setClockModal(false)}
         >
           <Pressable onPress={() => setClockModal(false)} style={styles.modalBackdrop}>
@@ -1602,2169 +1735,6 @@ export default function TasksScreen() {
           </Pressable>
         </Modal>
       )}
-      */}
     </View>
   );
 }
-
-export function isTaskOverdue(task: Task): boolean {
-  if (task.completed || !task.due_date) return false;
-  const parsed = parseTaskDate(task.due_date);
-  if (!parsed) return false;
-  return parsed.getTime() < startOfDay(new Date()).getTime();
-}
-
-export function isTaskForToday(task: Task): boolean {
-  if (task.completed) return false;
-  const now = new Date();
-  const today = startOfDay(now);
-  if (!task.due_date) {
-    const createdTime = task.created_at || task.createdAt;
-    if (createdTime) {
-      const createdDate = startOfDay(new Date(createdTime));
-      return createdDate.getTime() <= today.getTime();
-    }
-    return true;
-  }
-  const parsed = parseTaskDate(task.due_date);
-  if (!parsed) return true;
-  return startOfDay(parsed).getTime() === today.getTime();
-}
-
-const SCOPE_SMART_KEYS: SmartKey[] = ["all", "today", "tomorrow", "next7"];
-
-// Whether a task falls inside the date window of the active smart list, used for scope (mine/other) counts.
-function isTaskInSmartWindow(task: Task, selection: Selection): boolean {
-  if (selection.kind !== "smart") return true;
-  switch (selection.key) {
-    case "today":
-      return isTaskOverdue(task) || isTaskForToday(task);
-    case "tomorrow":
-      return isTaskForTomorrow(task);
-    case "next7":
-      return isTaskForNext7Days(task);
-    default:
-      return true;
-  }
-}
-
-export function isTaskForTomorrow(task: Task): boolean {
-  if (task.completed || !task.due_date) return false;
-  const parsed = parseTaskDate(task.due_date);
-  if (!parsed) return false;
-  const tomorrow = startOfDay(addDays(new Date(), 1));
-  return startOfDay(parsed).getTime() === tomorrow.getTime();
-}
-
-export function isTaskForNext7Days(task: Task): boolean {
-  if (task.completed || !task.due_date) return false;
-  const parsed = parseTaskDate(task.due_date);
-  if (!parsed) return false;
-  const now = new Date();
-  const taskDate = startOfDay(parsed);
-  const afterTomorrow = startOfDay(addDays(now, 2));
-  const in7 = startOfDay(addDays(now, 7));
-  return taskDate.getTime() >= afterTomorrow.getTime() && taskDate.getTime() <= in7.getTime();
-}
-
-export function isTaskLater(task: Task): boolean {
-  if (task.completed || !task.due_date) return false;
-  const parsed = parseTaskDate(task.due_date);
-  if (!parsed) return false;
-  const now = new Date();
-  const taskDate = startOfDay(parsed);
-  const in7 = startOfDay(addDays(now, 7));
-  return taskDate.getTime() > in7.getTime();
-}
-
-export function isTaskCompletedToday(task: Task): boolean {
-  if (!task.completed) return false;
-  const today = startOfDay(new Date());
-
-  // 1. Actions array check (audit logs / activity actions)
-  if (Array.isArray(task.actions)) {
-    const hasCompletedActionToday = task.actions.some((a) => {
-      const isCompleteAction = (a.type || "").toUpperCase() === "COMPLETED";
-      if (!isCompleteAction || !a.createdAt) return false;
-      return isSameDay(new Date(a.createdAt), today);
-    });
-    if (hasCompletedActionToday) return true;
-  }
-
-  // 2. completedAt / completed_at timestamp
-  const completedAt = task.completedAt || (task as any).completed_at;
-  if (completedAt) {
-    try {
-      if (isSameDay(new Date(completedAt), today)) return true;
-    } catch {}
-  }
-
-  // 3. updatedAt / updated_at timestamp
-  const updatedAt = task.updatedAt || (task as any).updated_at;
-  if (updatedAt) {
-    try {
-      if (isSameDay(new Date(updatedAt), today)) return true;
-    } catch {}
-  }
-
-  // 4. Due date is today
-  if (task.due_date) {
-    const parsed = parseTaskDate(task.due_date);
-    if (parsed && isSameDay(parsed, today)) return true;
-  }
-
-  // 5. endAt / startAt falls on today
-  if (task.endAt) {
-    try {
-      if (isSameDay(new Date(task.endAt), today)) return true;
-    } catch {}
-  }
-  if (task.startAt) {
-    try {
-      if (isSameDay(new Date(task.startAt), today)) return true;
-    } catch {}
-  }
-
-  return false;
-}
-
-function filterActiveTasks(tasks: Task[], selection: Selection, userId?: string): Task[] {
-  let result: Task[] = [];
-  if (selection.kind === "list") {
-    result = tasks.filter(
-      (task) =>
-        !task.completed &&
-        (task.list_id === selection.id ||
-          task.projectId === selection.id ||
-          (selection.id === "inbox" && (!task.list_id || task.list_id === "inbox" || task.list_id === "personal" || task.list_id === "work")))
-    );
-  } else {
-    const now = new Date();
-    const today = startOfDay(now);
-    const tomorrow = startOfDay(addDays(now, 1));
-    const in7 = startOfDay(addDays(now, 7));
-    switch (selection.key) {
-      case "today": {
-        const seen = new Set<string>();
-        result = tasks.filter((task) => {
-          if (task.completed) return false;
-          if (task.source === "recurring_series") return false;
-          if (!isTaskOverdue(task) && !isTaskForToday(task)) return false;
-          const dedupKey = `${task.title.trim().toLowerCase()}_${task.due_date?.slice(0, 10) || ""}`;
-          if (task.id.startsWith("offline_") && seen.has(dedupKey)) return false;
-          seen.add(dedupKey);
-          return true;
-        });
-        break;
-      }
-      case "tomorrow":
-        result = tasks.filter((task) => !task.completed && task.source !== "recurring_series" && isTaskForTomorrow(task));
-        break;
-      case "next7":
-        result = tasks.filter((task) => !task.completed && task.source !== "recurring_series" && isTaskForNext7Days(task));
-        break;
-      case "all":
-        result = tasks.filter((task) => !task.completed && task.source !== "recurring_series");
-        break;
-      case "recurring":
-        result = tasks.filter((task) => {
-          if (task.completed) return false;
-          return (
-            task.source === "recurring_series" ||
-            (task.recurrence && task.recurrence !== "none") ||
-            Boolean(task.repeatDays && task.repeatDays.length > 0)
-          );
-        });
-        break;
-      case "completed":
-        result = tasks.filter((task) => task.completed);
-        break;
-      default:
-        result = [];
-    }
-  }
-  return result.sort((a, b) => {
-    const aOver = isTaskOverdue(a);
-    const bOver = isTaskOverdue(b);
-    if (aOver && !bOver) return -1;
-    if (!aOver && bOver) return 1;
-    return getTaskTimestamp(b) - getTaskTimestamp(a);
-  });
-}
-
-function filterCompletedTasks(tasks: Task[], selection: Selection): Task[] {
-  let result: Task[] = [];
-  if (selection.kind === "list") {
-    result = tasks.filter(
-      (task) =>
-        task.completed &&
-        (task.list_id === selection.id ||
-          task.projectId === selection.id ||
-          (selection.id === "inbox" && (!task.list_id || task.list_id === "inbox" || task.list_id === "personal" || task.list_id === "work")))
-    );
-  } else {
-    const now = new Date();
-    const today = startOfDay(now);
-    const tomorrow = startOfDay(addDays(now, 1));
-    const in7 = startOfDay(addDays(now, 7));
-    switch (selection.key) {
-      case "today":
-        result = tasks.filter((task) => isTaskCompletedToday(task));
-        break;
-      case "all":
-      case "completed":
-        result = tasks.filter((task) => task.completed);
-        break;
-      case "recurring":
-        result = tasks.filter((task) => {
-          if (!task.completed) return false;
-          return (
-            task.source === "recurring_series" ||
-            (task.recurrence && task.recurrence !== "none") ||
-            Boolean(task.repeatDays && task.repeatDays.length > 0)
-          );
-        });
-        break;
-      default:
-        result = [];
-    }
-  }
-  return result.sort((a, b) => getTaskTimestamp(b) - getTaskTimestamp(a));
-}
-
-function EmptyState({ title, copy, icon, styles, colors }: { title: string; copy: string; icon: string | null; styles: ReturnType<typeof useStyles>; colors: ReturnType<typeof useTheme>["colors"] }) {
-  return (
-    <View style={styles.empty}>
-      <View style={styles.emptyIllustration}>
-        <View style={styles.emptyBlob} />
-        <View style={styles.emptyTray}>
-          {icon ? <Text style={{ fontSize: 40 }}>{icon}</Text> : <Ionicons name="file-tray-outline" size={44} color={colors.brandPrimary} />}
-        </View>
-        <View style={styles.starOne} />
-        <View style={styles.starTwo} />
-      </View>
-      <Text style={styles.emptyTitle}>{title}</Text>
-      <Text style={styles.emptyCopy}>{copy}</Text>
-    </View>
-  );
-}
-
-function ReminderCard({ reminder, onDismiss, styles, colors }: { reminder: Reminder; onDismiss: () => void; styles: ReturnType<typeof useStyles>; colors: ReturnType<typeof useTheme>["colors"] }) {
-  let relative = "";
-  try { relative = formatDistanceToNow(parseISO(reminder.trigger_at), { addSuffix: true }); } catch { relative = ""; }
-  return (
-    <View style={styles.reminderCard} testID={`reminder-card-${reminder.task_id}`}>
-      <View style={styles.reminderPulse}><Ionicons name="notifications" size={15} color={colors.onWarning} /></View>
-      <View style={{ flex: 1 }}>
-        <Text style={styles.reminderTitle} numberOfLines={1}>{reminder.title}</Text>
-        <Text style={styles.reminderMeta}>{REMINDER_LABELS[reminder.reminder_key] ?? "Reminder"} · {relative || "now"}</Text>
-      </View>
-      <Pressable testID={`dismiss-${reminder.task_id}-${reminder.reminder_key}`} onPress={onDismiss} style={styles.reminderDismiss}>
-        <Text style={styles.reminderDismissText}>Got it</Text>
-      </Pressable>
-    </View>
-  );
-}
-
-// A task I may escalate: view-only (no complete/delete), with an Escalate action.
-function EscalationRow({
-  task,
-  busy,
-  onPress,
-  onEscalate,
-  isLast,
-  styles,
-  colors,
-}: {
-  task: Task;
-  busy: boolean;
-  onPress: (task: Task) => void;
-  onEscalate: (task: Task) => void;
-  isLast?: boolean;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const due = formatTaskDueDateDisplay(task.due_date);
-  return (
-    <Pressable
-      testID={`escalation-row-${task.id}`}
-      onPress={() => onPress(task)}
-      style={({ pressed }) => [styles.escalationRow, !isLast && styles.escalationRowDivider, pressed && { opacity: 0.75 }]}
-    >
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={2} style={styles.escalationTitle}>{task.title}</Text>
-        <Text numberOfLines={1} style={styles.escalationMeta}>
-          {task.assigneeName ? `To ${task.assigneeName}` : "Unassigned"}
-          {due ? <Text style={isTaskOverdue(task) ? styles.escalationOverdue : null}>{` · ${due}`}</Text> : null}
-        </Text>
-      </View>
-      <Pressable
-        testID={`escalate-${task.id}`}
-        onPress={() => onEscalate(task)}
-        disabled={busy}
-        hitSlop={6}
-        style={({ pressed }) => [styles.escalateButton, pressed && { opacity: 0.8 }]}
-      >
-        {busy ? (
-          <ActivityIndicator size="small" color={colors.onBrandPrimary} />
-        ) : (
-          <>
-            <Ionicons name="arrow-up-circle-outline" size={15} color={colors.onBrandPrimary} />
-            <Text style={styles.escalateButtonText}>Escalate</Text>
-          </>
-        )}
-      </Pressable>
-    </Pressable>
-  );
-}
-
-function TaskRow({
-  task,
-  canDelete = true,
-  onPress,
-  onToggle,
-  onDelete,
-  onPostpone,
-  listsById,
-  isLast,
-  showDetails = true,
-  showTime = true,
-  hideDueDate = false,
-  styles,
-  colors,
-}: {
-  task: Task;
-  canDelete?: boolean;
-  onPress: (task: Task) => void;
-  onToggle: () => void;
-  onDelete: () => void;
-  onPostpone?: (task: Task) => void;
-  listsById: TaskList[];
-  isLast?: boolean;
-  showDetails?: boolean;
-  showTime?: boolean;
-  hideDueDate?: boolean;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const isOverdue = isTaskOverdue(task);
-
-  const dueDateLabel = useMemo(() => {
-    if (!task.due_date) return null;
-    const parsed = parseTaskDate(task.due_date);
-    if (!parsed) return null;
-    const today = new Date();
-    const tomorrow = addDays(today, 1);
-    if (isSameDay(parsed, today)) return "Today";
-    if (isSameDay(parsed, tomorrow)) return "Tomorrow";
-    return format(parsed, "d MMM");
-  }, [task.due_date]);
-
-  // Due date text color: red if overdue, blue (#3B82F6 / brandPrimary) if scheduled
-  const dateColor = (() => {
-    if (task.completed || !task.due_date) return null;
-    if (isOverdue) return "#EF4444";
-    return colors.brandPrimary || "#3B82F6";
-  })();
-
-  const latestRemark = useMemo(() => {
-    // 1. Check task.actions (ActivityAction[])
-    if (Array.isArray(task.actions) && task.actions.length > 0) {
-      const sorted = [...task.actions].sort((a, b) => {
-        const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return tB - tA;
-      });
-
-      const actionWithRemark = sorted.find(
-        (a) => typeof a.remarks === "string" && a.remarks.trim().length > 0
-      );
-      if (actionWithRemark && actionWithRemark.remarks) {
-        return actionWithRemark.remarks.trim();
-      }
-    }
-
-    // 2. Check task.auditLogs if present
-    if (Array.isArray(task.auditLogs) && task.auditLogs.length > 0) {
-      const sorted = [...task.auditLogs].sort((a: any, b: any) => {
-        const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return tB - tA;
-      });
-      const logWithRemark = sorted.find(
-        (l: any) =>
-          (typeof l.remarks === "string" && l.remarks.trim().length > 0) ||
-          (typeof l.reason === "string" && l.reason.trim().length > 0)
-      );
-      if (logWithRemark) {
-        const rem = logWithRemark.remarks || logWithRemark.reason;
-        if (typeof rem === "string" && rem.trim().length > 0) {
-          return rem.trim();
-        }
-      }
-    }
-
-    // 3. Direct remarks field if present on task object
-    if (typeof (task as any).remarks === "string" && (task as any).remarks.trim().length > 0) {
-      return (task as any).remarks.trim();
-    }
-
-    // 4. Fallback: check if task.notes has [Remark (...)]: ...
-    if (typeof task.notes === "string" && task.notes.includes("[Remark")) {
-      const remarkMatches = [...task.notes.matchAll(/\[Remark\s*(\([^)]*\))?\]:\s*([^\n]+)/gi)];
-      if (remarkMatches.length > 0) {
-        const last = remarkMatches[remarkMatches.length - 1];
-        if (last && last[2]) {
-          return last[2].trim();
-        }
-      }
-    }
-
-    return null;
-  }, [task.actions, task.auditLogs, (task as any).remarks, task.notes]);
-
-  const checkScale = useRef(new Animated.Value(1)).current;
-  const translateX = useRef(new Animated.Value(0)).current;
-
-  const handleCheck = () => {
-    Animated.sequence([
-      Animated.timing(checkScale, {
-        toValue: 0.65,
-        duration: 90,
-        useNativeDriver: true,
-      }),
-      Animated.spring(checkScale, {
-        toValue: 1,
-        friction: 4,
-        tension: 200,
-        useNativeDriver: true,
-      }),
-    ]).start();
-    void playPopSound();
-    onToggle();
-  };
-
-  const hasHapticCrossed = useRef(false);
-
-  const panResponder = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponder: (_, gestureState) => {
-        if (!canDelete && gestureState.dx < -12) return false;
-        return Math.abs(gestureState.dx) > 12 && Math.abs(gestureState.dy) < 15;
-      },
-      onPanResponderGrant: () => {
-        hasHapticCrossed.current = false;
-      },
-      onPanResponderMove: (_, gestureState) => {
-        if (!canDelete && gestureState.dx < 0) {
-          translateX.setValue(0);
-          return;
-        }
-        translateX.setValue(gestureState.dx);
-        if (Math.abs(gestureState.dx) > 80 && !hasHapticCrossed.current) {
-          hasHapticCrossed.current = true;
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        } else if (Math.abs(gestureState.dx) < 70) {
-          hasHapticCrossed.current = false;
-        }
-      },
-      onPanResponderRelease: (_, gestureState) => {
-        const SWIPE_THRESHOLD = 80;
-        if (gestureState.dx > SWIPE_THRESHOLD) {
-          // Swipe Right -> Complete Task
-          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          Animated.timing(translateX, {
-            toValue: 400,
-            duration: 180,
-            useNativeDriver: true,
-          }).start(() => {
-            handleCheck();
-            translateX.setValue(0);
-          });
-        } else if (gestureState.dx < -SWIPE_THRESHOLD && canDelete) {
-          // Swipe Left -> Delete Task
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-          Animated.timing(translateX, {
-            toValue: -400,
-            duration: 180,
-            useNativeDriver: true,
-          }).start(() => {
-            onDelete();
-            translateX.setValue(0);
-          });
-        } else {
-          // Spring back
-          Animated.spring(translateX, {
-            toValue: 0,
-            friction: 7,
-            tension: 140,
-            useNativeDriver: true,
-          }).start();
-        }
-      },
-    })
-  ).current;
-
-  const leftOpacity = translateX.interpolate({
-    inputRange: [0, 40, 90],
-    outputRange: [0, 0.5, 1],
-    extrapolate: "clamp",
-  });
-
-  const rightOpacity = translateX.interpolate({
-    inputRange: [-90, -40, 0],
-    outputRange: [1, 0.5, 0],
-    extrapolate: "clamp",
-  });
-
-  const leftScale = translateX.interpolate({
-    inputRange: [0, 90],
-    outputRange: [0.6, 1.1],
-    extrapolate: "clamp",
-  });
-
-  const rightScale = translateX.interpolate({
-    inputRange: [-90, 0],
-    outputRange: [1.1, 0.6],
-    extrapolate: "clamp",
-  });
-
-  return (
-    <View style={styles.swipeContainer}>
-      {/* Left Action (Swipe Right -> Complete) */}
-      <Animated.View style={[styles.swipeActionLeft, { opacity: leftOpacity }]}>
-        <Animated.View style={{ transform: [{ scale: leftScale }], flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Ionicons name="checkmark-circle" size={22} color="#FFFFFF" />
-          <Text style={styles.swipeActionText}>{task.completed ? "Uncomplete" : "Complete"}</Text>
-        </Animated.View>
-      </Animated.View>
-
-      {/* Right Action (Swipe Left -> Delete) */}
-      {canDelete ? (
-        <Animated.View style={[styles.swipeActionRight, { opacity: rightOpacity }]}>
-          <Animated.View style={{ transform: [{ scale: rightScale }], flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={styles.swipeActionText}>Delete</Text>
-            <Ionicons name="trash" size={20} color="#FFFFFF" />
-          </Animated.View>
-        </Animated.View>
-      ) : null}
-
-      {/* Main Task Row */}
-      <Animated.View
-        {...panResponder.panHandlers}
-        style={[
-          styles.taskRow,
-          isLast && styles.taskRowLast,
-          { transform: [{ translateX }], backgroundColor: colors.surface }
-        ]}
-      >
-        <Pressable
-          testID={`task-row-${task.id}`}
-          onPress={() => onPress(task)}
-          style={({ pressed }) => [
-            styles.taskRowInner,
-            pressed && styles.rowPressed,
-            latestRemark ? { alignItems: "flex-start" } : null,
-          ]}
-        >
-          {/* Checkbox with bounce */}
-          <Pressable
-            testID={`toggle-${task.id}`}
-            onPress={handleCheck}
-            style={[styles.checkboxTouch, latestRemark ? { marginTop: 1 } : null]}
-          >
-            <Animated.View style={[styles.checkbox, task.completed && styles.checkboxDone, { transform: [{ scale: checkScale }] }]}>
-              {task.completed ? <Ionicons name="checkmark" size={11} color="#FFFFFF" /> : null}
-            </Animated.View>
-          </Pressable>
-
-          {/* Main Content (Title & Latest Remark) */}
-          <View style={styles.taskContent}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              {/* {(task.recurrence && task.recurrence !== "none") || task.source === "recurring_series" || (task.repeatDays && task.repeatDays.length > 0) ? (
-                <Ionicons name="repeat-outline" size={13} color={colors.brandPrimary} />
-              ) : null} */}
-              <Text style={[styles.taskTitle, task.completed && styles.taskDone, { flex: 1 }]} numberOfLines={1}>
-                {task.title}
-              </Text>
-            </View>
-            {latestRemark ? (
-              <View style={styles.taskRemarkRow}>
-                <Ionicons
-                  name="chatbubble-ellipses-outline"
-                  size={12}
-                  color={colors.muted}
-                  style={styles.taskRemarkIcon}
-                />
-                <Text style={[styles.taskRemarkText, task.completed && styles.taskRemarkDone]}>
-                  {latestRemark}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-
-          {/* Right: Date */}
-          {dueDateLabel && !hideDueDate ? (
-            <Text
-              style={[
-                styles.taskDateText,
-                { color: dateColor || colors.brandPrimary },
-                latestRemark ? { marginTop: 1 } : null,
-              ]}
-              numberOfLines={1}
-            >
-              {dueDateLabel}
-            </Text>
-          ) : null}
-        </Pressable>
-      </Animated.View>
-    </View>
-  );
-}
-
-const ITEM_HEIGHT = 52;
-
-function DraggableListSection({
-  lists,
-  activeListId,
-  listCounts,
-  onSelectList,
-  onDeleteList,
-  onReorder,
-  onDragStart,
-  onDragEnd,
-  styles,
-  colors,
-}: {
-  lists: TaskList[];
-  activeListId: string | null;
-  listCounts: Record<string, number>;
-  onSelectList: (id: string) => void;
-  onDeleteList?: (id: string, name: string) => void;
-  onReorder: (ids: string[]) => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const [items, setItems] = useState(lists);
-  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
-  const dragY = useRef(new Animated.Value(0)).current;
-
-  // Animated offset values for each slot
-  const animOffsets = useRef<Animated.Value[]>([]).current;
-  if (animOffsets.length !== lists.length) {
-    animOffsets.length = 0;
-    lists.forEach(() => animOffsets.push(new Animated.Value(0)));
-  }
-
-  const draggingIndexRef = useRef<number | null>(null);
-  const hoverIndexRef = useRef<number | null>(null);
-  const itemsRef = useRef(lists);
-  itemsRef.current = items;
-
-  useEffect(() => {
-    setItems(lists);
-  }, [lists]);
-
-  const updateNeighborOffsets = (dragIdx: number, hoverIdx: number) => {
-    itemsRef.current.forEach((_, idx) => {
-      if (idx === dragIdx) return;
-      let targetY = 0;
-      if (hoverIdx > dragIdx) {
-        if (idx > dragIdx && idx <= hoverIdx) {
-          targetY = -ITEM_HEIGHT;
-        }
-      } else if (hoverIdx < dragIdx) {
-        if (idx < dragIdx && idx >= hoverIdx) {
-          targetY = ITEM_HEIGHT;
-        }
-      }
-      if (animOffsets[idx]) {
-        Animated.spring(animOffsets[idx], {
-          toValue: targetY,
-          friction: 9,
-          tension: 90,
-          useNativeDriver: true,
-        }).start();
-      }
-    });
-  };
-
-  const resetAllOffsets = () => {
-    animOffsets.forEach((anim) => {
-      anim.setValue(0);
-    });
-  };
-
-  const getPanResponder = (index: number) =>
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onStartShouldSetPanResponderCapture: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponderCapture: () => true,
-      onPanResponderGrant: () => {
-        draggingIndexRef.current = index;
-        hoverIndexRef.current = index;
-        setDraggingIndex(index);
-        dragY.setValue(0);
-        resetAllOffsets();
-        onDragStart();
-      },
-      onPanResponderMove: (_, gestureState) => {
-        dragY.setValue(gestureState.dy);
-        const curItems = itemsRef.current;
-        const startIndex = draggingIndexRef.current ?? index;
-        const dy = gestureState.dy;
-
-        let delta = 0;
-        if (dy > 0) {
-          delta = Math.floor((dy + ITEM_HEIGHT * 0.35) / ITEM_HEIGHT);
-        } else {
-          delta = Math.ceil((dy - ITEM_HEIGHT * 0.35) / ITEM_HEIGHT);
-        }
-
-        const nextHover = Math.max(0, Math.min(curItems.length - 1, startIndex + delta));
-
-        if (nextHover !== hoverIndexRef.current) {
-          hoverIndexRef.current = nextHover;
-          updateNeighborOffsets(startIndex, nextHover);
-        }
-      },
-      onPanResponderRelease: () => {
-        const startIndex = draggingIndexRef.current;
-        const targetIndex = hoverIndexRef.current;
-        const curItems = [...itemsRef.current];
-
-        if (startIndex !== null && targetIndex !== null && startIndex !== targetIndex) {
-          const [movedItem] = curItems.splice(startIndex, 1);
-          curItems.splice(targetIndex, 0, movedItem);
-          setItems(curItems);
-          onReorder(curItems.map((item) => item.id));
-        }
-
-        draggingIndexRef.current = null;
-        hoverIndexRef.current = null;
-        setDraggingIndex(null);
-        dragY.setValue(0);
-        resetAllOffsets();
-        onDragEnd();
-      },
-      onPanResponderTerminate: () => {
-        draggingIndexRef.current = null;
-        hoverIndexRef.current = null;
-        setDraggingIndex(null);
-        dragY.setValue(0);
-        resetAllOffsets();
-        onDragEnd();
-      },
-    });
-
-  return (
-    <View style={{ marginVertical: 2 }}>
-      {items.map((list, index) => {
-        const isDragging = draggingIndex === index;
-        const panResponder = getPanResponder(index);
-        const animOffset = animOffsets[index] || new Animated.Value(0);
-
-        return (
-          <Animated.View
-            key={list.id}
-            style={[
-              styles.drawerRow,
-              activeListId === list.id && styles.drawerRowActive,
-              isDragging
-                ? {
-                    transform: [{ translateY: dragY }],
-                    zIndex: 99,
-                    backgroundColor: colors.surfaceSecondary,
-                    shadowColor: "#000",
-                    shadowOpacity: 0.2,
-                    shadowRadius: 10,
-                    shadowOffset: { width: 0, height: 4 },
-                    elevation: 8,
-                  }
-                : {
-                    transform: [{ translateY: animOffset }],
-                  },
-            ]}
-          >
-            <Pressable
-              testID={`user-list-${list.id}`}
-              onPress={() => onSelectList(list.id)}
-              style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 12 }}
-            >
-              <View style={styles.drawerIconEmoji}>
-                <Text style={{ fontSize: 20 }}>{list.emoji}</Text>
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.drawerLabel, activeListId === list.id && styles.drawerLabelActive]}>
-                  {list.name}
-                </Text>
-                {list.system ? <Text style={styles.drawerHint}>System list</Text> : null}
-              </View>
-              <Text style={styles.drawerCount}>{listCounts[list.id] ?? 0}</Text>
-            </Pressable>
-
-            {!list.system && onDeleteList ? (
-              <Pressable
-                testID={`delete-list-${list.id}`}
-                onPress={() => onDeleteList(list.id, list.name)}
-                style={{ paddingHorizontal: 6, paddingVertical: 4 }}
-              >
-                <Ionicons name="trash-outline" size={18} color={colors.error} />
-              </Pressable>
-            ) : null}
-
-            <View
-              {...panResponder.panHandlers}
-              style={[styles.dragHandle, { touchAction: "none", userSelect: "none" } as any]}
-              testID={`drag-handle-${list.id}`}
-            >
-              <Ionicons name="reorder-three-outline" size={24} color={isDragging ? colors.brandPrimary : colors.muted} />
-            </View>
-          </Animated.View>
-        );
-      })}
-    </View>
-  );
-}
-
-const formatClockTime = (iso?: string | null) => {
-  if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    return isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true });
-  } catch {
-    return "";
-  }
-};
-
-function DrawerSheet(props: {
-  visible: boolean;
-  selection: Selection;
-  lists: TaskList[];
-  listCounts: Record<string, number>;
-  smartCounts: Record<SmartKey, number>;
-  allDatesScope: "all" | "mine" | "other";
-  assignedToMeCount: number;
-  otherCount: number;
-  userName: string;
-  userEmail: string;
-  onSelectSmart: (key: SmartKey) => void;
-  onSelectAllDatesScope: (scope: "all" | "mine" | "other") => void;
-  onSelectList: (id: string) => void;
-  onDeleteList?: (id: string, name: string) => void;
-  onNavigateFocus: () => void;
-  onNavigateHabits: () => void;
-  onNavigateFollowing: () => void;
-  followingActive: boolean;
-  onClose: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const insets = useSafeAreaInsets();
-  const { user, reorderLists, todayAttendance } = useApp();
-  const [isDragging, setIsDragging] = useState(false);
-  const [attendanceModal, setAttendanceModal] = useState(false);
-
-  const {
-    visible,
-    selection,
-    lists,
-    listCounts,
-    smartCounts,
-    allDatesScope,
-    assignedToMeCount,
-    otherCount,
-    userName,
-    userEmail,
-    onSelectSmart,
-    onSelectAllDatesScope,
-    onSelectList,
-    onDeleteList,
-    onNavigateFocus,
-    onNavigateHabits,
-    onNavigateFollowing,
-    followingActive,
-    onClose,
-    styles,
-    colors,
-  } = props;
-  const activeListId = selection.kind === "list" ? selection.id : null;
-  const activeSmart = selection.kind === "smart" && !followingActive ? selection.key : null;
-
-  return (
-    <Modal visible={visible} animationType="fade" transparent statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.drawerBackdrop}>
-        <Pressable
-          onPress={() => { /* trap */ }}
-          style={[
-            styles.drawerPanel,
-            {
-              paddingTop: Math.max(insets.top + 12, 44),
-              paddingBottom: Math.max(insets.bottom, 12),
-            },
-          ]}
-          testID="drawer-panel"
-        >
-          <View style={styles.drawerHeader}>
-            <View style={styles.drawerAvatar}>
-              {isImageUri(user?.avatarUrl) ? (
-                <Image source={{ uri: user!.avatarUrl }} style={{ width: 44, height: 44, borderRadius: 22 }} />
-              ) : user?.avatarUrl ? (
-                <Text style={{ fontSize: 22 }}>{user.avatarUrl}</Text>
-              ) : (
-                <Text style={styles.drawerAvatarText}>{(userName || "T").slice(0, 1).toUpperCase()}</Text>
-              )}
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.drawerName}>{userName}</Text>
-              <Text style={styles.drawerEmail} numberOfLines={1}>{userEmail}</Text>
-            </View>
-          </View>
-          <ScrollView showsVerticalScrollIndicator={false} scrollEnabled={!isDragging}>
-            <Text style={[styles.drawerSection, { marginTop: 8 }]}>Smart lists</Text>
-            {SMART_LISTS.map((list) => {
-              if (list.key === "tomorrow") {
-                return (
-                  <Pressable
-                    key="following"
-                    testID="drawer-following"
-                    onPress={onNavigateFollowing}
-                    style={({ pressed }) => [
-                      styles.drawerRow,
-                      followingActive && styles.drawerRowActive,
-                      pressed && styles.rowPressed,
-                    ]}
-                  >
-                    <View style={[styles.drawerIcon, followingActive && styles.drawerIconActive]}>
-                      <Ionicons
-                        name="eye-outline"
-                        size={18}
-                        color={followingActive ? colors.onBrandPrimary : colors.brandPrimary}
-                      />
-                    </View>
-                    <Text style={[styles.drawerLabel, { flex: 1 }, followingActive && styles.drawerLabelActive]}>
-                      Informed & Escalations
-                    </Text>
-                  </Pressable>
-                );
-              }
-              const isSmartActive = activeSmart === list.key;
-
-              return (
-                <Pressable
-                  key={list.key}
-                  testID={`smart-${list.key}`}
-                  onPress={() => onSelectSmart(list.key)}
-                  style={({ pressed }) => [
-                    styles.drawerRow,
-                    isSmartActive && styles.drawerRowActive,
-                    pressed && styles.rowPressed,
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.drawerIcon,
-                      isSmartActive && styles.drawerIconActive,
-                    ]}
-                  >
-                    <Ionicons
-                      name={list.icon as never}
-                      size={18}
-                      color={
-                        isSmartActive
-                          ? colors.onBrandPrimary
-                          : colors.brandPrimary
-                      }
-                    />
-                  </View>
-                  <Text
-                    style={[
-                      styles.drawerLabel,
-                      { flex: 1 },
-                      isSmartActive && styles.drawerLabelActive,
-                    ]}
-                  >
-                    {list.label}
-                  </Text>
-                  <Text
-                    style={[
-                      styles.drawerCount,
-                      isSmartActive && {
-                        color: colors.brandPrimary,
-                        fontWeight: "600",
-                      },
-                    ]}
-                  >
-                    {smartCounts[list.key]}
-                  </Text>
-                </Pressable>
-              );
-            })}
-
-            {/* <View style={styles.drawerSectionHeader}>
-              <Text style={styles.drawerSection}>Lists</Text>
-            </View> */}
-
-            {/* <DraggableListSection
-              lists={lists}
-              activeListId={activeListId}
-              listCounts={listCounts}
-              onSelectList={(id) => onSelectList(id)}
-              onDeleteList={onDeleteList}
-              onReorder={(newIds) => void reorderLists(newIds)}
-              onDragStart={() => setIsDragging(true)}
-              onDragEnd={() => setIsDragging(false)}
-              styles={styles}
-              colors={colors}
-            /> */}
-
-            <View style={styles.drawerSectionHeader}>
-              <Text style={styles.drawerSection}>Tools</Text>
-            </View>
-            {/* Attendance & Clock drawer item — disabled for now
-            <Pressable
-              testID="drawer-attendance"
-              onPress={() => setAttendanceModal(true)}
-              style={({ pressed }) => [styles.drawerRow, pressed && styles.rowPressed]}
-            >
-              <View
-                style={[
-                  styles.drawerIcon,
-                  todayAttendance?.checkOut
-                    ? { backgroundColor: "rgba(16, 185, 129, 0.12)" }
-                    : todayAttendance?.checkIn
-                    ? { backgroundColor: "rgba(59, 130, 246, 0.12)" }
-                    : null,
-                ]}
-              >
-                <Ionicons
-                  name={todayAttendance?.checkOut ? "checkmark-circle-outline" : todayAttendance?.checkIn ? "time" : "time-outline"}
-                  size={18}
-                  color={todayAttendance?.checkOut ? "#10B981" : todayAttendance?.checkIn ? "#3B82F6" : colors.brandPrimary}
-                />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.drawerLabel}>Attendance & Clock</Text>
-                <Text style={styles.drawerHint}>
-                  {todayAttendance?.checkOut
-                    ? `Clocked out · ${formatClockTime(todayAttendance.checkOut)}`
-                    : todayAttendance?.checkIn
-                    ? `Clocked in · ${formatClockTime(todayAttendance.checkIn)}`
-                    : "Tap to clock in for today"}
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={16} color={colors.muted} />
-            </Pressable>
-            */}
-            <Pressable testID="drawer-focus" onPress={onNavigateFocus} style={({ pressed }) => [styles.drawerRow, pressed && styles.rowPressed]}>
-              <View style={styles.drawerIcon}><Ionicons name="timer-outline" size={18} color={colors.brandPrimary} /></View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.drawerLabel}>Focus timer</Text>
-                <Text style={styles.drawerHint}>Pomodoro 25 · beat procrastination</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={16} color={colors.muted} />
-            </Pressable>
-            {/* <Pressable testID="drawer-habits" onPress={onNavigateHabits} style={({ pressed }) => [styles.drawerRow, pressed && styles.rowPressed]}>
-              <View style={styles.drawerIcon}><Ionicons name="leaf-outline" size={18} color={colors.brandPrimary} /></View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.drawerLabel}>Habit tracker</Text>
-                <Text style={styles.drawerHint}>60+ ideas · streaks & rituals</Text>
-              </View>
-              <Ionicons name="chevron-forward" size={16} color={colors.muted} />
-            </Pressable> */}
-          </ScrollView>
-        </Pressable>
-      </Pressable>
-
-      {/* Attendance modal — disabled for now
-      {attendanceModal && (
-        <Modal
-          visible={attendanceModal}
-          animationType="fade"
-          transparent
-          statusBarTranslucent
-          onRequestClose={() => setAttendanceModal(false)}
-        >
-          <Pressable onPress={() => setAttendanceModal(false)} style={styles.modalBackdrop}>
-            <Pressable onPress={() => {}} style={{ width: "100%", maxWidth: 360 }}>
-              <ClockWidget variant="card" onClose={() => setAttendanceModal(false)} />
-            </Pressable>
-          </Pressable>
-        </Modal>
-      )}
-      */}
-    </Modal>
-  );
-}
-
-function MenuSheet(props: {
-  visible: boolean;
-  onSignOut: () => void;
-  onClose: () => void;
-  onOpenVoice: () => void;
-  onOpenFilter: () => void;
-  onOpenViewOptions: () => void;
-  onOpenArrange: () => void;
-  onShareList: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const insets = useSafeAreaInsets();
-  const { visible, onSignOut, onClose, onOpenVoice, onOpenFilter, onOpenViewOptions, onOpenArrange, onShareList, styles, colors } = props;
-  return (
-    <Modal visible={visible} animationType="fade" transparent statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.menuBackdrop}>
-        <Pressable onPress={() => { /* trap */ }} style={[styles.menuCard, { top: insets.top + 44 }]} testID="menu-card">
-          <MenuItem icon="mic-outline" label="Voice capture" onPress={onOpenVoice} styles={styles} colors={colors} testID="menu-voice" />
-          <MenuItem icon="funnel-outline" label="Filter" onPress={onOpenFilter} styles={styles} colors={colors} testID="menu-filter" />
-          <MenuItem icon="options-outline" label="View options" onPress={onOpenViewOptions} styles={styles} colors={colors} testID="menu-view" />
-          <MenuItem icon="swap-vertical-outline" label="Arrange tasks" onPress={onOpenArrange} styles={styles} colors={colors} testID="menu-arrange" />
-          <MenuItem icon="share-social-outline" label="Share list" onPress={onShareList} styles={styles} colors={colors} testID="menu-share" />
-          <View style={styles.menuDivider} />
-          <MenuItem icon="log-out-outline" label="Sign out" onPress={onSignOut} tone="danger" styles={styles} colors={colors} testID="menu-sign-out" />
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-function MenuItem({ icon, label, onPress, tone = "default", styles, colors, testID }: { icon: string; label: string; onPress: () => void; tone?: "default" | "danger"; styles: ReturnType<typeof useStyles>; colors: ReturnType<typeof useTheme>["colors"]; testID: string }) {
-  const color = tone === "danger" ? colors.error : colors.onSurface;
-  return (
-    <Pressable testID={testID} onPress={onPress} style={({ pressed }) => [styles.menuItem, pressed && styles.rowPressed]}>
-      <Ionicons name={icon as never} size={18} color={color} />
-      <Text style={[styles.menuLabel, { color }]}>{label}</Text>
-    </Pressable>
-  );
-}
-
-function EmployeeSearchModal(props: {
-  visible: boolean;
-  onClose: () => void;
-  employees: { id: string; name: string; count: number }[];
-  selectedId: string | null;
-  onSelect: (id: string | null) => void;
-  totalCount: number;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const { visible, onClose, employees, selectedId, onSelect, totalCount, styles, colors } = props;
-  const [query, setQuery] = useState("");
-
-  useEffect(() => {
-    if (visible) {
-      setQuery("");
-    }
-  }, [visible]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return employees;
-    return employees.filter((e) => e.name.toLowerCase().includes(q));
-  }, [employees, query]);
-
-  return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.modalBackdrop}>
-        <Pressable onPress={() => {}} style={[styles.modalCard, { maxHeight: 520 }]}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Filter by Employee</Text>
-            <Pressable onPress={onClose} hitSlop={8}>
-              <Ionicons name="close" size={20} color={colors.muted} />
-            </Pressable>
-          </View>
-
-          {/* Search Box */}
-          <View style={styles.modalSearchBox}>
-            <Ionicons name="search" size={16} color={colors.muted} />
-            <TextInput
-              autoFocus
-              value={query}
-              onChangeText={setQuery}
-              placeholder="Search employee name..."
-              placeholderTextColor={colors.muted}
-              style={styles.modalSearchInput}
-              returnKeyType="search"
-            />
-            {query ? (
-              <Pressable onPress={() => setQuery("")} hitSlop={6}>
-                <Ionicons name="close-circle" size={16} color={colors.muted} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
-            {/* All Others option */}
-            {!query ? (
-              <Pressable
-                onPress={() => {
-                  onSelect(null);
-                  onClose();
-                }}
-                style={styles.modalOptionRow}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1 }}>
-                  <Ionicons name="people-outline" size={16} color={!selectedId ? colors.brandPrimary : colors.muted} />
-                  <Text style={[styles.modalOptionText, !selectedId && styles.modalOptionTextActive, { flex: 1 }]}>
-                    All Others
-                  </Text>
-                  <Text style={{ fontSize: 12, color: colors.muted, fontWeight: "600", marginRight: 6 }}>
-                    {totalCount} tasks
-                  </Text>
-                </View>
-                {!selectedId ? (
-                  <Ionicons name="checkmark" size={18} color={colors.brandPrimary} />
-                ) : null}
-              </Pressable>
-            ) : null}
-
-            {/* Filtered employee list */}
-            {filtered.map((emp) => {
-              const isSelected = selectedId === emp.id;
-              return (
-                <Pressable
-                  key={emp.id}
-                  onPress={() => {
-                    onSelect(emp.id);
-                    onClose();
-                  }}
-                  style={styles.modalOptionRow}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1 }}>
-                    <Ionicons name="person-outline" size={15} color={isSelected ? colors.brandPrimary : colors.muted} />
-                    <Text style={[styles.modalOptionText, isSelected && styles.modalOptionTextActive, { flex: 1 }]} numberOfLines={1}>
-                      {emp.name}
-                    </Text>
-                    <Text style={{ fontSize: 12, color: colors.muted, fontWeight: "600", marginRight: 6 }}>
-                      {emp.count} {emp.count === 1 ? "task" : "tasks"}
-                    </Text>
-                  </View>
-                  {isSelected ? (
-                    <Ionicons name="checkmark" size={18} color={colors.brandPrimary} />
-                  ) : null}
-                </Pressable>
-              );
-            })}
-
-            {filtered.length === 0 ? (
-              <View style={{ paddingVertical: 24, alignItems: "center" }}>
-                <Text style={{ color: colors.muted, fontSize: 14 }}>No employees found</Text>
-              </View>
-            ) : null}
-          </ScrollView>
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-function TaskFilterModal(props: {
-  visible: boolean;
-  filterPriority: string;
-  setFilterPriority: (p: string) => void;
-  filterAssignee: string;
-  setFilterAssignee: (a: string) => void;
-  assignees: { id: string; name: string; count?: number }[];
-  onClose: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const { visible, filterPriority, setFilterPriority, filterAssignee, setFilterAssignee, assignees, onClose, styles, colors } = props;
-  const [tempPriority, setTempPriority] = useState(filterPriority);
-  const [tempAssignee, setTempAssignee] = useState(filterAssignee);
-
-  useEffect(() => {
-    if (visible) {
-      setTempPriority(filterPriority);
-      setTempAssignee(filterAssignee);
-    }
-  }, [visible, filterPriority, filterAssignee]);
-
-  const priorities = [
-    { key: "all", label: "All Priorities" },
-    { key: "critical", label: "🔴 Critical" },
-    { key: "high", label: "🔴 High" },
-    { key: "medium", label: "🟡 Medium" },
-    { key: "low", label: "🔵 Low" },
-    { key: "none", label: "⚪ No Priority" },
-  ];
-
-  const handleApply = () => {
-    setFilterPriority(tempPriority);
-    setFilterAssignee(tempAssignee);
-    onClose();
-  };
-
-  const handleReset = () => {
-    setTempPriority("all");
-    setTempAssignee("all");
-    setFilterPriority("all");
-    setFilterAssignee("all");
-    onClose();
-  };
-
-  return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.modalBackdrop}>
-        <Pressable onPress={() => {}} style={styles.modalCard}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Filter Tasks by Priority</Text>
-            <Pressable onPress={onClose} hitSlop={8}>
-              <Ionicons name="close" size={20} color={colors.muted} />
-            </Pressable>
-          </View>
-
-          <ScrollView style={{ maxHeight: 220 }} showsVerticalScrollIndicator={false}>
-            {priorities.map((item) => (
-              <Pressable
-                key={item.key}
-                onPress={() => setTempPriority(item.key)}
-                style={styles.modalOptionRow}
-              >
-                <Text style={[styles.modalOptionText, tempPriority === item.key && styles.modalOptionTextActive]}>
-                  {item.label}
-                </Text>
-                {tempPriority === item.key ? (
-                  <Ionicons name="checkmark" size={18} color={colors.brandPrimary} />
-                ) : null}
-              </Pressable>
-            ))}
-
-          </ScrollView>
-
-          <View style={styles.modalActions}>
-            <Pressable onPress={handleReset} style={styles.modalButton}>
-              <Text style={styles.modalButtonText}>Reset</Text>
-            </Pressable>
-            <Pressable onPress={handleApply} style={[styles.modalButton, styles.modalButtonPrimary]}>
-              <Text style={styles.modalButtonPrimaryText}>Apply</Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-function TaskViewOptionsModal(props: {
-  visible: boolean;
-  showCompletedSection: boolean;
-  setShowCompletedSection: (v: boolean) => void;
-  showDetails: boolean;
-  setShowDetails: (v: boolean) => void;
-  showTime: boolean;
-  setShowTime: (v: boolean) => void;
-  onClose: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const { visible, showCompletedSection, setShowCompletedSection, showDetails, setShowDetails, showTime, setShowTime, onClose, styles, colors } = props;
-
-  return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.modalBackdrop}>
-        <Pressable onPress={() => {}} style={styles.modalCard}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>View Options</Text>
-            <Pressable onPress={onClose} hitSlop={8}>
-              <Ionicons name="close" size={20} color={colors.muted} />
-            </Pressable>
-          </View>
-
-          <View style={styles.modalOptionRow}>
-            <View style={styles.modalOptionLeft}>
-              <Ionicons name="checkmark-done-outline" size={20} color={colors.brandPrimary} />
-              <Text style={styles.modalOptionText}>Show Completed Section</Text>
-            </View>
-            <Switch
-              value={showCompletedSection}
-              onValueChange={setShowCompletedSection}
-              trackColor={{ false: colors.border, true: colors.brandPrimary }}
-            />
-          </View>
-
-          <View style={styles.modalOptionRow}>
-            <View style={styles.modalOptionLeft}>
-              <Ionicons name="person-outline" size={20} color={colors.brandPrimary} />
-              <Text style={styles.modalOptionText}>Show Assignee & List</Text>
-            </View>
-            <Switch
-              value={showDetails}
-              onValueChange={setShowDetails}
-              trackColor={{ false: colors.border, true: colors.brandPrimary }}
-            />
-          </View>
-
-          <View style={[styles.modalOptionRow, { borderBottomWidth: 0 }]}>
-            <View style={styles.modalOptionLeft}>
-              <Ionicons name="time-outline" size={20} color={colors.brandPrimary} />
-              <Text style={styles.modalOptionText}>Show Date & Alarm</Text>
-            </View>
-            <Switch
-              value={showTime}
-              onValueChange={setShowTime}
-              trackColor={{ false: colors.border, true: colors.brandPrimary }}
-            />
-          </View>
-
-          <View style={styles.modalActions}>
-            <Pressable onPress={onClose} style={[styles.modalButton, styles.modalButtonPrimary]}>
-              <Text style={styles.modalButtonPrimaryText}>Done</Text>
-            </Pressable>
-          </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-function TaskArrangeModal(props: {
-  visible: boolean;
-  arrangeBy: "due_date" | "priority" | "title" | "created";
-  setArrangeBy: (v: "due_date" | "priority" | "title" | "created") => void;
-  onClose: () => void;
-  styles: ReturnType<typeof useStyles>;
-  colors: ReturnType<typeof useTheme>["colors"];
-}) {
-  const { visible, arrangeBy, setArrangeBy, onClose, styles, colors } = props;
-
-  const options: { key: "due_date" | "priority" | "title" | "created"; label: string; icon: string }[] = [
-    { key: "due_date", label: "By Due Date", icon: "calendar-outline" },
-    { key: "priority", label: "By Priority (High to Low)", icon: "alert-circle-outline" },
-    { key: "title", label: "By Title (A - Z)", icon: "text-outline" },
-    { key: "created", label: "By Creation Time (Newest)", icon: "time-outline" },
-  ];
-
-  return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable onPress={onClose} style={styles.modalBackdrop}>
-        <Pressable onPress={() => {}} style={styles.modalCard}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Arrange Tasks</Text>
-            <Pressable onPress={onClose} hitSlop={8}>
-              <Ionicons name="close" size={20} color={colors.muted} />
-            </Pressable>
-          </View>
-
-          {options.map((opt, idx) => (
-            <Pressable
-              key={opt.key}
-              onPress={() => {
-                setArrangeBy(opt.key);
-                onClose();
-              }}
-              style={[styles.modalOptionRow, idx === options.length - 1 && { borderBottomWidth: 0 }]}
-            >
-              <View style={styles.modalOptionLeft}>
-                <Ionicons name={opt.icon as never} size={18} color={arrangeBy === opt.key ? colors.brandPrimary : colors.muted} />
-                <Text style={[styles.modalOptionText, arrangeBy === opt.key && styles.modalOptionTextActive]}>
-                  {opt.label}
-                </Text>
-              </View>
-              {arrangeBy === opt.key ? (
-                <Ionicons name="checkmark-circle" size={18} color={colors.brandPrimary} />
-              ) : null}
-            </Pressable>
-          ))}
-        </Pressable>
-      </Pressable>
-    </Modal>
-  );
-}
-
-const useStyles = makeStyles((colors) => ({
-  screen: { flex: 1, backgroundColor: colors.surfaceSecondary },
-  headerBar: { flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingBottom: 8, gap: 4, backgroundColor: colors.surfaceSecondary },
-  headerTitle: { color: colors.onSurface, fontSize: 18, fontWeight: "600", flex: 1, marginLeft: 4 },
-  headerCount: { color: colors.muted, fontSize: 13, fontWeight: "500" },
-  iconButton: { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 12 },
-  notificationBadge: {
-    position: "absolute",
-    top: 5,
-    right: 5,
-    backgroundColor: "#EF4444",
-    borderRadius: 8,
-    minWidth: 16,
-    height: 16,
-    paddingHorizontal: 3,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  notificationBadgeText: {
-    color: "#FFFFFF",
-    fontSize: 9,
-    fontWeight: "700",
-    textAlign: "center",
-  },
-  content: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 120 },
-
-  /* Clean modern section cards (Overdue, Today, Completed, Upcoming) */
-  simpleSectionCard: {
-    backgroundColor: colors.surface,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-    shadowColor: "#000",
-    shadowOpacity: 0.01,
-    shadowRadius: 4,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
-    marginBottom: 12,
-  },
-  simpleSectionHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  simpleSectionHeaderExpanded: {
-    marginBottom: 8,
-    paddingBottom: 4,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.divider,
-  },
-  simpleSectionTitle: {
-    color: colors.onSurface,
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  simpleSectionRight: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-  },
-  postponeButton: {
-    paddingHorizontal: 4,
-    paddingVertical: 2,
-  },
-  postponeButtonText: {
-    color: "#2563EB",
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  simpleSectionCount: {
-    color: colors.muted,
-    fontSize: 13,
-    fontWeight: "500",
-  },
-  simpleSectionBody: {
-    paddingTop: 2,
-  },
-  escalationRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingVertical: 12,
-  },
-  escalationRowDivider: {
-    borderBottomWidth: 1,
-    borderBottomColor: colors.divider,
-  },
-  escalationTitle: {
-    color: colors.onSurface,
-    fontSize: 15,
-    fontWeight: "500",
-  },
-  escalationMeta: {
-    color: colors.muted,
-    fontSize: 12,
-    marginTop: 4,
-  },
-  escalationOverdue: {
-    color: "#EF4444",
-  },
-  escalateButton: {
-    minHeight: 34,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: colors.brandPrimary,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  escalateButtonText: {
-    color: colors.onBrandPrimary,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-
-  /* Overdue Box — highlighted card container on top */
-  overdueCardGroup: {
-    backgroundColor: colors.surface,
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 6,
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: colors.border,
-    shadowColor: "#000",
-    shadowOpacity: 0.03,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
-    marginBottom: 14,
-  },
-  overdueCardHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 6,
-    marginBottom: 4,
-  },
-  overdueHeaderLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  overdueCardTitle: {
-    color: "#EF4444",
-    fontSize: 15,
-    fontWeight: "700",
-  },
-  overdueCountBadge: {
-    backgroundColor: "#FEE2E2",
-    borderRadius: 12,
-    paddingHorizontal: 7,
-    paddingVertical: 1,
-    borderWidth: 1,
-    borderColor: "#FCA5A5",
-  },
-  overdueCountBadgeText: {
-    color: "#DC2626",
-    fontSize: 11,
-    fontWeight: "700",
-  },
-  overdueListBody: {
-    paddingTop: 2,
-  },
-
-  /* Task list — clean white card container */
-  cardGroup: {
-    backgroundColor: colors.surface,
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: colors.border,
-    shadowColor: "#000",
-    shadowOpacity: 0.03,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
-    marginBottom: 14,
-  },
-  completedCardGroup: {
-    backgroundColor: colors.surface,
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 6,
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: colors.border,
-    shadowColor: "#000",
-    shadowOpacity: 0.03,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
-    marginBottom: 16,
-  },
-  completedCardHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 6, marginBottom: 4 },
-  completedCardTitle: { color: colors.muted, fontSize: 14, fontWeight: "600" },
-  completedCardRight: { flexDirection: "row", alignItems: "center", gap: 4 },
-  completedCardCount: { color: colors.muted, fontSize: 13, fontWeight: "500" },
-  completedListBody: { paddingTop: 2 },
-  sectionHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingTop: 12,
-    paddingBottom: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.divider,
-    marginBottom: 6,
-  },
-  sectionHeaderLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  sectionHeaderTitle: {
-    color: colors.onSurface,
-    fontSize: 14,
-    fontWeight: "700",
-  },
-
-  remindersBlock: { marginTop: 4, marginBottom: 14 },
-  remindersHeader: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 10 },
-  sectionTitle: { color: colors.onSurface, fontSize: 15, fontWeight: "600" },
-  count: { color: colors.muted, fontSize: 12, marginLeft: 4 },
-  reminderCard: { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: colors.surface, borderRadius: 16, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: colors.border },
-  reminderPulse: { width: 30, height: 30, borderRadius: 10, backgroundColor: colors.warning, alignItems: "center", justifyContent: "center" },
-  reminderTitle: { color: colors.onSurface, fontSize: 13, fontWeight: "600" },
-  reminderMeta: { color: colors.muted, fontSize: 11, marginTop: 3 },
-  reminderDismiss: { minHeight: 32, paddingHorizontal: 12, borderRadius: 10, backgroundColor: colors.brandTertiary, justifyContent: "center" },
-  reminderDismissText: { color: colors.brandPrimary, fontSize: 11, fontWeight: "600" },
-
-  empty: { alignItems: "center", paddingTop: 60, paddingHorizontal: 20 },
-  emptyIllustration: { width: 220, height: 200, alignItems: "center", justifyContent: "center", marginBottom: 32 },
-  emptyBlob: { position: "absolute", width: 200, height: 130, borderRadius: 100, backgroundColor: colors.surfaceSecondary, top: 40 },
-  emptyTray: { width: 100, height: 90, borderRadius: 22, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: colors.onSurface, shadowColor: colors.surfaceInverse, shadowOpacity: 0.06, shadowRadius: 6, shadowOffset: { width: 0, height: 3 }, elevation: 2 },
-  starOne: { position: "absolute", top: 18, right: 30, width: 10, height: 10, borderRadius: 2, backgroundColor: colors.onSurface, transform: [{ rotate: "45deg" }] },
-  starTwo: { position: "absolute", bottom: 40, left: 20, width: 6, height: 6, borderRadius: 1, backgroundColor: colors.onSurface, transform: [{ rotate: "45deg" }] },
-  emptyTitle: { color: colors.onSurface, fontSize: 18, fontWeight: "700", marginBottom: 8 },
-  emptyCopy: { color: colors.muted, fontSize: 14, textAlign: "center", lineHeight: 20, maxWidth: 260 },
-
-  /* ── Task row (clean card with rounded borders and shadow) ── */
-  swipeContainer: { position: "relative", overflow: "hidden" },
-  swipeActionLeft: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    bottom: 0,
-    width: "100%",
-    backgroundColor: "#22C55E",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-start",
-    paddingLeft: 20,
-  },
-  swipeActionRight: {
-    position: "absolute",
-    right: 0,
-    top: 0,
-    bottom: 0,
-    width: "100%",
-    backgroundColor: "#EF4444",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    paddingRight: 20,
-  },
-  swipeActionText: { color: "#FFFFFF", fontSize: 14, fontWeight: "600" },
-
-  taskRow: {
-    paddingVertical: 9,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.divider,
-  },
-  taskRowInner: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  taskRowLast: { borderBottomWidth: 0 },
-  rowPressed: { opacity: 0.65 },
-
-  checkboxTouch: { padding: 4, margin: -4 },
-  checkbox: {
-    width: 18,
-    height: 18,
-    borderRadius: 5,
-    borderWidth: 1.5,
-    borderColor: colors.borderStrong,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  checkboxDone: { backgroundColor: "#CBD5E1", borderColor: "#CBD5E1" },
-
-  taskContent: {
-    flex: 1,
-    minWidth: 0,
-    justifyContent: "center",
-    gap: 2,
-  },
-  taskTitle: {
-    color: colors.onSurface,
-    fontSize: 15,
-    fontWeight: "500",
-    lineHeight: 20,
-  },
-  taskDone: {
-    color: "#9CA3AF",
-    fontWeight: "400",
-  },
-  taskRemarkRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    marginTop: 3,
-    gap: 4,
-  },
-  taskRemarkIcon: {
-    marginTop: 2,
-    flexShrink: 0,
-  },
-  taskRemarkText: {
-    flex: 1,
-    color: colors.muted,
-    fontSize: 12.5,
-    lineHeight: 17,
-  },
-  taskRemarkDone: {
-    color: "#9CA3AF",
-    opacity: 0.7,
-  },
-  taskRightMeta: {
-    alignItems: "flex-end",
-    justifyContent: "center",
-    gap: 2,
-    flexShrink: 0,
-    marginLeft: 8,
-  },
-  overdueBadge: {
-    backgroundColor: "#FEE2E2",
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderWidth: 1,
-    borderColor: "#EF4444",
-    marginBottom: 2,
-  },
-  overdueBadgeText: {
-    color: "#DC2626",
-    fontSize: 10,
-    fontWeight: "700",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
-  },
-  postponeQuickBtn: {
-    padding: 2,
-    borderRadius: 4,
-  },
-  taskDateText: {
-    fontSize: 13,
-    fontWeight: "500",
-    flexShrink: 0,
-  },
-  alarmIcon: {
-    marginTop: 1,
-  },
-
-  /* Meta line: person + list */
-  metaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexWrap: "wrap",
-    marginTop: 2,
-  },
-  metaItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  metaText: {
-    color: colors.muted,
-    fontSize: 12,
-    fontWeight: "400",
-  },
-  metaDot: {
-    color: colors.muted,
-    fontSize: 12,
-  },
-
-  viewMoreButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.divider,
-  },
-  viewMoreButtonText: {
-    fontSize: 13,
-    fontWeight: "500",
-    color: colors.brandPrimary,
-  },
-
-  undoToast: { position: "absolute", left: 16, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "#1e2230", paddingHorizontal: 16, paddingVertical: 12, borderRadius: 16, shadowColor: "#000", shadowOpacity: 0.22, shadowRadius: 12, elevation: 8, zIndex: 100 },
-  undoToastText: { color: "#ffffff", fontSize: 14, fontWeight: "500" },
-  undoButton: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, backgroundColor: colors.brandPrimary },
-  undoButtonText: { color: colors.onBrandPrimary, fontSize: 13, fontWeight: "700" },
-
-  drawerBackdrop: { flex: 1, backgroundColor: "rgba(20,22,30,0.4)" },
-  drawerPanel: { width: 300, height: "100%", backgroundColor: colors.surface, paddingHorizontal: 18 },
-  drawerHeader: { flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 14, paddingVertical: 4 },
-  drawerAvatar: { width: 44, height: 44, borderRadius: 22, backgroundColor: colors.surfaceSecondary, alignItems: "center", justifyContent: "center" },
-  drawerAvatarText: { color: colors.onSurface, fontSize: 18, fontWeight: "700" },
-  drawerName: { color: colors.onSurface, fontSize: 15, fontWeight: "700" },
-  drawerEmail: { color: colors.muted, fontSize: 12, marginTop: 1 },
-  drawerSection: { color: colors.muted, fontSize: 11, fontWeight: "600", letterSpacing: 0.8, textTransform: "capitalize" },
-  drawerSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 14, marginBottom: 6 },
-  dragHandle: { paddingHorizontal: 8, paddingVertical: 8, justifyContent: "center", alignItems: "center" },
-  drawerRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10, paddingHorizontal: 6, borderRadius: 12 },
-  drawerRowActive: { backgroundColor: colors.brandTertiary },
-  drawerIcon: { width: 34, height: 34, borderRadius: 10, backgroundColor: colors.surfaceSecondary, alignItems: "center", justifyContent: "center" },
-  drawerIconActive: { backgroundColor: colors.brandPrimary },
-  drawerIconEmoji: { width: 34, height: 34, borderRadius: 10, backgroundColor: colors.surfaceSecondary, alignItems: "center", justifyContent: "center" },
-  drawerLabel: { color: colors.onSurface, fontSize: 14, fontWeight: "600" },
-  drawerLabelActive: { color: colors.onBrandTertiary },
-  drawerHint: { color: colors.muted, fontSize: 11, marginTop: 2 },
-  drawerCount: { color: colors.muted, fontSize: 12, fontWeight: "500", minWidth: 20, textAlign: "right" },
-  allDatesSubOptions: {
-    paddingLeft: 20,
-    marginTop: 2,
-    marginBottom: 4,
-    gap: 2,
-  },
-  subDrawerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 7,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-  },
-  subDrawerRowActive: {
-    backgroundColor: colors.surfaceSecondary,
-  },
-  subDrawerLabel: {
-    color: colors.onSurfaceSecondary,
-    fontSize: 13,
-    fontWeight: "500",
-    flex: 1,
-  },
-  subDrawerLabelActive: {
-    color: colors.brandPrimary,
-    fontWeight: "700",
-  },
-  allDatesScopeContainer: {
-    paddingHorizontal: 16,
-    paddingTop: 4,
-    paddingBottom: 8,
-    backgroundColor: colors.surfaceSecondary,
-  },
-  allDatesSegmentedControl: {
-    flexDirection: "row",
-    backgroundColor: colors.surface,
-    borderRadius: 14,
-    padding: 3,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  scopeSegment: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    paddingVertical: 7,
-    paddingHorizontal: 4,
-    borderRadius: 10,
-    gap: 5,
-  },
-  scopeSegmentActive: {
-    backgroundColor: colors.brandPrimary,
-    shadowColor: colors.brandPrimary,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  scopeSegmentText: {
-    color: colors.muted,
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  scopeSegmentTextActive: {
-    color: "#FFFFFF",
-    fontWeight: "700",
-  },
-  scopeBadge: {
-    backgroundColor: colors.surfaceSecondary,
-    borderRadius: 9,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  scopeBadgeActive: {
-    backgroundColor: "rgba(255, 255, 255, 0.28)",
-  },
-  scopeBadgeText: {
-    color: colors.muted,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  scopeBadgeTextActive: {
-    color: "#FFFFFF",
-  },
-  assigneeFilterBar: {
-    paddingVertical: 8,
-    backgroundColor: colors.surfaceSecondary,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.divider,
-  },
-  assigneeFilterScroll: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 16,
-  },
-  assigneeChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  assigneeChipActive: {
-    backgroundColor: colors.brandTertiary,
-    borderColor: colors.brandPrimary,
-  },
-  assigneeChipText: {
-    color: colors.onSurface,
-    fontSize: 13,
-    fontWeight: "500",
-  },
-  assigneeChipTextActive: {
-    color: colors.brandPrimary,
-    fontWeight: "700",
-  },
-  assigneeChipCount: {
-    color: colors.muted,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  assigneeChipCountActive: {
-    color: colors.brandPrimary,
-  },
-  assigneeSearchBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 20,
-    backgroundColor: colors.surfaceSecondary,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  assigneeSearchBtnText: {
-    color: colors.brandPrimary,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  modalSearchBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: colors.surfaceSecondary,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  modalSearchInput: {
-    flex: 1,
-    color: colors.onSurface,
-    fontSize: 14,
-    padding: 0,
-  },
-
-  menuBackdrop: { flex: 1, backgroundColor: "transparent" },
-  menuCard: { position: "absolute", right: 12, backgroundColor: colors.surface, borderRadius: 16, paddingVertical: 8, minWidth: 220, shadowColor: colors.surfaceInverse, shadowOpacity: 0.12, shadowRadius: 22, shadowOffset: { width: 0, height: 8 }, elevation: 8 },
-  menuItem: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 12 },
-  menuLabel: { fontSize: 14, fontWeight: "500" },
-  menuDivider: { height: 1, backgroundColor: colors.divider, marginVertical: 4 },
-
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.65)",
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 20,
-  },
-  modalCard: {
-    width: "100%",
-    maxWidth: 400,
-    backgroundColor: colors.surface,
-    borderRadius: 20,
-    padding: 20,
-    shadowColor: "#000",
-    shadowOpacity: 0.15,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 6 },
-    elevation: 8,
-  },
-  modalHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 16,
-  },
-  modalTitle: {
-    fontSize: 15,
-    fontWeight: "600",
-    color: colors.onSurface,
-  },
-  modalSectionTitle: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: colors.muted,
-    textTransform: "uppercase",
-    letterSpacing: 0.8,
-    marginTop: 12,
-    marginBottom: 8,
-  },
-  modalOptionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 13,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.divider,
-  },
-  modalOptionLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    flex: 1,
-  },
-  modalOptionText: {
-    fontSize: 15,
-    color: colors.onSurface,
-    fontWeight: "500",
-  },
-  modalOptionTextActive: {
-    color: colors.brandPrimary,
-    fontWeight: "700",
-  },
-  modalActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: 12,
-    marginTop: 20,
-  },
-  modalButton: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 12,
-    backgroundColor: colors.surfaceSecondary,
-  },
-  modalButtonPrimary: {
-    backgroundColor: colors.brandPrimary,
-  },
-  modalButtonText: {
-    fontSize: 14,
-    fontWeight: "600",
-    color: colors.onSurface,
-  },
-  modalButtonPrimaryText: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: colors.onBrandPrimary,
-  },
-}));
-

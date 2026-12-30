@@ -16,7 +16,13 @@
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#1B293B"
       },
-      "package": "com.neweltechnologies.ticktrack"
+      "package": "com.neweltechnologies.ticktrack",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      ]
     },
     "androidStatusBar": {
       "barStyle": "dark-content",
@@ -56,7 +62,11 @@
     },
     "extra": {
       "router": {},
-      "backendUrl": "https://ticktrack-api.neweltechnologies.com/api/v1"
-    }
+      "backendUrl": "https://newelplanner-revamp-api-prod.neweltechnologies.in/api/v1",
+      "eas": {
+        "projectId": "2512b94e-a398-44b6-9c8b-274432555fd7"
+      }
+    },
+    "owner": "himanshu.newel"
   }
 }

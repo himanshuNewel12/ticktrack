@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import { Keyboard, Platform } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 /**
- * Current on-screen keyboard height (0 when hidden).
+ * How much of the bottom of the screen the keyboard covers (0 when hidden).
  *
  * Bottom sheets inside a <Modal> don't get resized for the keyboard on Android
  * (edge-to-edge ignores adjustResize), so they lift themselves by this amount.
+ *
+ * Android reports the keyboard height without the navigation bar underneath it, so that
+ * inset is added back; otherwise sheets end up partly behind the keyboard.
  */
 export function useKeyboardHeight(): number {
   const [height, setHeight] = useState(0);
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     // iOS has "will" events, so the sheet moves with the keyboard; Android only has "did".
@@ -22,5 +27,5 @@ export function useKeyboardHeight(): number {
     };
   }, []);
 
-  return height;
+  return height > 0 && Platform.OS === "android" ? height + insets.bottom : height;
 }

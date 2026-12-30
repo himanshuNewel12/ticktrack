@@ -75,8 +75,8 @@ export function BiometricAuthProvider({ children }: { children: React.ReactNode 
         if (savedEnabled && supported) {
           setIsBiometricEnabled(true);
         }
-      } catch (e) {
-        console.warn("Biometric init check error:", e);
+      } catch {
+        // Treated as "biometrics unavailable".
       }
     })();
   }, []);

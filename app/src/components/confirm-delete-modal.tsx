@@ -34,7 +34,7 @@ export function ConfirmDeleteModal({
   if (!visible) return null;
 
   return (
-    <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable style={styles.backdrop} onPress={onClose} testID="confirm-modal-backdrop">
         <Pressable style={styles.card} onPress={() => { /* trap */ }} testID="confirm-modal-card">
           <View style={styles.iconCircle}>

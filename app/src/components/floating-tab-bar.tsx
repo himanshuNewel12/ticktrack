@@ -22,7 +22,7 @@ const SCREEN_BACKGROUND: Record<string, "surface" | "surfaceSecondary"> = {
   settings: "surfaceSecondary",
 };
 
-/** Tabs shown in the bar, in order. Other routes (today, focus, habits) stay hidden. */
+/** Tabs shown in the bar, in order. Other routes (today) stay hidden. */
 const TABS: { name: string; label: string; icon: string; activeIcon: string }[] = [
   { name: "tasks", label: "Tasks", icon: "checkbox-outline", activeIcon: "checkbox" },
   { name: "calendar", label: "Calendar", icon: "calendar-clear-outline", activeIcon: "calendar-clear" },

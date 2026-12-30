@@ -361,7 +361,7 @@ export default function CalendarScreen() {
       <TaskComposer kind={composer} onClose={() => setComposer(null)} defaultDue={format(selected, "yyyy-MM-dd")} />
 
       {/* 3-Dots Dropdown Menu */}
-      <Modal visible={menu} transparent animationType="fade" statusBarTranslucent onRequestClose={() => setMenu(false)}>
+      <Modal visible={menu} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={() => setMenu(false)}>
         <Pressable onPress={() => setMenu(false)} style={styles.menuBackdrop}>
           <Pressable onPress={() => { /* trap */ }} style={[styles.viewMenuCard, { top: insets.top + 44 }]} testID="calendar-menu-card">
             <MenuItem
@@ -672,7 +672,7 @@ function ViewOptionsModal(props: {
               <View style={styles.optionsToggleRow}>
                 <View style={{ flex: 1, paddingRight: 10 }}>
                   <Text style={styles.optionsLabel}>Show Completed</Text>
-                  <Text style={styles.optionsSubtext}>Including completed tasks, checked-in habits and subscribed calendar events.</Text>
+                  <Text style={styles.optionsSubtext}>Including completed tasks and subscribed calendar events.</Text>
                 </View>
                 <Switch value={showCompleted} onValueChange={setShowCompleted} trackColor={{ false: colors.border, true: colors.brandPrimary }} />
               </View>
@@ -778,7 +778,7 @@ function ArrangeTasksDrawer(props: {
   }, [filteredTasks, activeTab, lists]);
 
   return (
-    <Modal visible={visible} animationType="slide" transparent statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" transparent statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.drawerBackdrop}>
         <Pressable onPress={() => { /* trap */ }} style={[styles.arrangePanel, { paddingTop: insets.top + 10, paddingBottom: insets.bottom + 10 }]}>
           {/* Panel Header */}
@@ -865,7 +865,7 @@ function ArrangeSettingsModal(props: {
   const { visible, arrangeType, setArrangeType, showNotes, setShowNotes, showHierarchy, setShowHierarchy, onClose, styles, colors } = props;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.dialogBackdrop}>
         <Pressable onPress={() => { /* trap */ }} style={styles.dialogCard}>
           <Text style={styles.dialogTitle}>Arrange Tasks</Text>
@@ -959,7 +959,7 @@ function ShareScheduleModal(props: {
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent={false} statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" transparent={false} statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <View style={[styles.screen, { paddingTop: insets.top }]}>
         {/* Header with Close and Tabs */}
         <View style={styles.shareHeader}>
@@ -1057,7 +1057,7 @@ function FilterRangeModal(props: {
   ];
 
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.dialogBackdrop}>
         <Pressable onPress={() => {}} style={[styles.dialogCard, { maxWidth: 360 }]}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
@@ -1146,7 +1146,7 @@ function CalendarSubscriptionModal(props: {
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <Pressable onPress={onClose} style={styles.dialogBackdrop}>
         <Pressable onPress={() => {}} style={[styles.dialogCard, { maxWidth: 380, maxHeight: "88%" }]}>
           <ScrollView showsVerticalScrollIndicator={false}>

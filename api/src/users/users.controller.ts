@@ -3,6 +3,7 @@ import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard, PermissionsGuard } from '../auth/guards/rbac.guard';
 import { UsersService } from './users.service';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Permissions } from '../auth/decorators/rbac.decorator';
 import { Permission } from '../auth/constants/rbac.constants';
 
@@ -18,7 +19,7 @@ export class UsersController {
   // pickers keep working while tokens without permissions are refused.
   @Get('assignable')
   @Permissions(Permission.ACTIVITY_VIEW)
-  findAssignable() {
-    return this.usersService.findAssignableUsers();
+  findAssignable(@CurrentUser() actor: any) {
+    return this.usersService.findAssignableUsers(actor.role);
   }
 }

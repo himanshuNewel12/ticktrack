@@ -19,7 +19,7 @@ export function DeleteRepeatModal({ visible, title, onChoose }: Props) {
   const insets = useSafeAreaInsets();
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => onChoose(null)} statusBarTranslucent>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => onChoose(null)} statusBarTranslucent navigationBarTranslucent>
       <View style={styles.overlay}>
         <Pressable style={styles.backdrop} onPress={() => onChoose(null)} accessibilityLabel="Dismiss" />
         <View style={[styles.sheet, { paddingBottom: insets.bottom + 16 }]}>

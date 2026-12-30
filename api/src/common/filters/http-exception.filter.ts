@@ -10,6 +10,8 @@ import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { redactAndCap, sanitizeLogText } from '../redact';
+import { recordThrottled } from '../throttle-log';
+import { throttlerIdentity } from '../rate-limit-identity';
 
 /** Stored request bodies are capped at this size (finding F-10). */
 const MAX_STORED_BODY_BYTES = 4096;
@@ -28,6 +30,27 @@ const UNPERSISTED_STATUSES = new Set([
   HttpStatus.TOO_MANY_REQUESTS,
 ]);
 
+/**
+ * Errors raised by the JSON / urlencoded body parsers before any route runs (finding
+ * N-02). They are answered with the right 4xx status and never stored in ErrorLog: they
+ * come before authentication, so storing them would let anyone grow the table.
+ */
+const BODY_PARSER_ERRORS: Record<string, { status: number; message: string }> = {
+  'entity.parse.failed': { status: HttpStatus.BAD_REQUEST, message: 'Malformed request body' },
+  'entity.too.large': { status: HttpStatus.PAYLOAD_TOO_LARGE, message: 'Request body too large' },
+  'parameters.too.many': { status: HttpStatus.PAYLOAD_TOO_LARGE, message: 'Too many parameters' },
+  'request.size.invalid': { status: HttpStatus.BAD_REQUEST, message: 'Malformed request body' },
+  'request.aborted': { status: HttpStatus.BAD_REQUEST, message: 'Request aborted' },
+  'encoding.unsupported': { status: HttpStatus.UNSUPPORTED_MEDIA_TYPE, message: 'Unsupported content encoding' },
+  'charset.unsupported': { status: HttpStatus.UNSUPPORTED_MEDIA_TYPE, message: 'Unsupported charset' },
+};
+
+export function bodyParserError(exception: unknown): { status: number; message: string } | null {
+  const e = exception as any;
+  const type = e?.type ?? e?.cause?.type;
+  return typeof type === 'string' ? BODY_PARSER_ERRORS[type] ?? null : null;
+}
+
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger(AllExceptionsFilter.name);
@@ -38,6 +61,23 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+
+    const parserError = bodyParserError(exception);
+    if (parserError) {
+      this.logger.warn(
+        sanitizeLogText(`${request.method} ${request.url.split('?')[0]} ${parserError.status} - ${parserError.message}`, 600),
+      );
+      if (!response.headersSent) {
+        response.status(parserError.status).json({
+          statusCode: parserError.status,
+          timestamp: new Date().toISOString(),
+          path: sanitizeLogText(request.url.split('?')[0], 500),
+          method: request.method,
+          message: parserError.message,
+        });
+      }
+      return;
+    }
 
     const status =
       exception instanceof HttpException
@@ -77,6 +117,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
     );
     if (isServerError) {
       this.logger.error(logLine, exception instanceof Error ? exception.stack : undefined);
+    } else if (status === HttpStatus.TOO_MANY_REQUESTS) {
+      // Throttling is logged in aggregate, not once per request (finding R-01).
+      recordThrottled(throttlerIdentity(request), 'throttler', path);
     } else {
       this.logger.warn(logLine);
     }

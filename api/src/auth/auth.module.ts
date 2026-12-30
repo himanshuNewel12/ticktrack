@@ -7,6 +7,8 @@ import { AuthController } from './auth.controller';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { ActiveUserService } from './active-user.service';
 import { TokenRevocationService } from './token-revocation.service';
+import { LoginAttemptService } from './lockout';
+import { SessionService } from './session.service';
 import { accessTokenTtl, JWT_ALGORITHM } from './auth.config';
 import { PrismaModule } from '../prisma/prisma.module';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -29,7 +31,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
       inject: [ConfigService],
     }),
   ],
-  providers: [AuthService, JwtStrategy, ActiveUserService, TokenRevocationService],
+  providers: [AuthService, JwtStrategy, ActiveUserService, TokenRevocationService, LoginAttemptService, SessionService],
   controllers: [AuthController],
   exports: [AuthService],
 })

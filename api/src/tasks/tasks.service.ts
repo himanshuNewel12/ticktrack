@@ -529,6 +529,37 @@ export class TasksService {
   }
 
   /**
+   * Milestone, change request, sprint and predecessor must belong to the task's project
+   * (finding N-04). Checks the value being set, or the current value when the task moves
+   * to another project, so no link to a foreign project's record can remain.
+   */
+  private async assertReferencesInProject(
+    projectId: string,
+    oldTask: any,
+    dto: { milestoneId?: string | null; crId?: string | null; sprintId?: string | null; predecessorId?: string | null; projectId?: string },
+  ) {
+    const moved = projectId !== oldTask.projectId;
+    const effective = (key: 'milestoneId' | 'crId' | 'sprintId' | 'predecessorId') =>
+      dto[key] !== undefined ? dto[key] : moved ? oldTask[key] ?? null : undefined;
+
+    const checks: { id: string | null | undefined; label: string; load: (id: string) => Promise<{ projectId: string } | null> }[] = [
+      { id: effective('milestoneId'), label: 'Milestone', load: (rid) => this.prisma.milestone.findUnique({ where: { id: rid }, select: { projectId: true } }) },
+      { id: effective('crId'), label: 'Change request', load: (rid) => this.prisma.changeRequest.findUnique({ where: { id: rid }, select: { projectId: true } }) },
+      { id: effective('sprintId'), label: 'Sprint', load: (rid) => this.prisma.sprint.findUnique({ where: { id: rid }, select: { projectId: true } }) },
+      { id: effective('predecessorId'), label: 'Predecessor task', load: (rid) => this.prisma.task.findUnique({ where: { id: rid }, select: { projectId: true } }) },
+    ];
+
+    for (const check of checks) {
+      if (!check.id) continue;
+      const record = await check.load(check.id);
+      if (!record) throw new NotFoundException(`${check.label} not found`);
+      if (record.projectId !== projectId) {
+        throw new BadRequestException(`${check.label} must belong to the same project as the task`);
+      }
+    }
+  }
+
+  /**
    * projectId / parentId changes (finding F-02): a task may only move into a project the
    * caller is involved in, and only under a parent task of that same project.
    */
@@ -736,6 +767,8 @@ export class TasksService {
 
     const dto = updateTaskDto as any;
     await this.assertHierarchyChangeAllowed(id, oldTask, dto, actor!);
+    const targetProjectId: string = dto.projectId ?? oldTask.projectId;
+    await this.assertReferencesInProject(targetProjectId, oldTask, dto);
 
     if (dto.status === 'COMPLETED') {
       const pendingSubtasks = (oldTask.subTasks ?? []).filter((st: any) => st.status !== 'COMPLETED');
@@ -821,7 +854,7 @@ export class TasksService {
     // Replace the assignee set when assigneeIds is provided; keep primary in sync.
     if (assigneeIds !== undefined) {
       const uniqueAssigneeIds = [...new Set(assigneeIds)];
-      await this.validateAssigneesAllocated(oldTask.projectId, uniqueAssigneeIds, actor);
+      await this.validateAssigneesAllocated(targetProjectId, uniqueAssigneeIds, actor);
       await this.prisma.taskAssignee.deleteMany({ where: { taskId: id } });
       if (uniqueAssigneeIds.length > 0) {
         await this.prisma.taskAssignee.createMany({
@@ -833,7 +866,14 @@ export class TasksService {
         taskData.assigneeId = uniqueAssigneeIds[0] ?? null;
       }
     } else if (taskData.assigneeId !== undefined && taskData.assigneeId) {
-      await this.validateAssigneesAllocated(oldTask.projectId, [taskData.assigneeId], actor);
+      await this.validateAssigneesAllocated(targetProjectId, [taskData.assigneeId], actor);
+    } else if (targetProjectId !== oldTask.projectId) {
+      // Moved without new assignees: the current ones must be on the new project (N-04).
+      const current = [
+        ...(taskData.assigneeId === null ? [] : [oldTask.assigneeId]),
+        ...((oldTask as any).taskAssignees ?? []).map((ta: any) => ta.user?.id),
+      ].filter(Boolean) as string[];
+      await this.validateAssigneesAllocated(targetProjectId, [...new Set(current)], actor);
     }
 
     // Daily effort: a flagged hand-typed value is stored as-is (its working-day

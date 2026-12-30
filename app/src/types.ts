@@ -133,17 +133,6 @@ export type Reminder = {
   fired: boolean;
 };
 
-export type Habit = {
-  id: string;
-  name: string;
-  category: string;
-  target: string;
-  completed_today: boolean;
-  streak: number;
-};
-
-export type CatalogHabit = { id: string; name: string; category: string };
-
 export type AppNotification = {
   id: string;
   type: string;

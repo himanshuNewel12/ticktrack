@@ -2,7 +2,9 @@ import { PropsWithChildren, createContext, useCallback, useContext, useEffect, u
 import { Alert, AppState, type AppStateStatus } from "react-native";
 
 import { ApiError, api, postJson, setOnUnauthorized, uploadFiles, uploadVoiceNote } from "@/src/api";
+import { router } from "expo-router";
 import { storage } from "@/src/utils/storage";
+import { requestOpenTask } from "@/src/features/tasks/open-task";
 import { setCrashUser } from "@/src/utils/crash-reporter";
 import { getTaskTimestamp } from "@/src/utils/date-utils";
 import {
@@ -17,7 +19,7 @@ import {
   ACTION_SNOOZE_TASK,
   Notifications,
 } from "@/src/utils/notification-service";
-import type { Attendance, AppNotification, AssignableUser, CatalogHabit, Habit, Reminder, LocalAttachment, Task, TaskAction, TaskAttachment, TaskList, UpdateTaskPayload, User, VoiceNote } from "@/src/types";
+import type { Attendance, AppNotification, AssignableUser, Reminder, LocalAttachment, Task, TaskAction, TaskAttachment, TaskList, UpdateTaskPayload, User, VoiceNote } from "@/src/types";
 
 export type OfflineTaskQueueItem = {
   tempId: string;
@@ -32,6 +34,31 @@ const MAX_CACHED_TASKS = 200;
 let cacheTasksTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** Offline cache: debounced, open tasks first, capped, with trimmed history so one storage value stays small. */
+/** Task-related alerts only; read ones expire 48h after creation. */
+function filterAppAlerts(list: AppNotification[] | unknown): AppNotification[] {
+  const expiryCutoff = Date.now() - 48 * 60 * 60 * 1000;
+  return (Array.isArray(list) ? (list as AppNotification[]) : []).filter((item) => {
+    const t = (item.type || "").toUpperCase();
+    const entityType = String((item as any).metadata?.entityType || "").toUpperCase();
+    const relevant = t.startsWith("ACTIVITY_") || t.startsWith("TASK_") || entityType === "ACTIVITY" || entityType === "TASK";
+    if (!relevant) return false;
+    if (!item.isRead) return true;
+    const created = new Date(item.createdAt).getTime();
+    return Number.isNaN(created) || created >= expiryCutoff;
+  });
+}
+
+/** Earliest of the responses' server times, or null if any is missing (older API). */
+function syncPoint(...responses: unknown[]): string | null {
+  const stamps = responses.map((r: any) => r?.meta?.serverTime).filter((x): x is string => typeof x === "string");
+  return stamps.length === responses.length ? stamps.sort()[0] : null;
+}
+
+/** Most changes a delta poll handles; beyond this a full reload is cheaper and safer. */
+const DELTA_LIMIT = 200;
+/** How often the heartbeat does a full reload (to catch tasks removed from you, series, users, lists). */
+const FULL_REFRESH_EVERY_MS = 5 * 60 * 1000;
+
 function cacheTasks(list: Task[]) {
   if (cacheTasksTimer) clearTimeout(cacheTasksTimer);
   cacheTasksTimer = setTimeout(() => {
@@ -64,15 +91,12 @@ function migrateQueuedBody(body: Record<string, unknown>): Record<string, unknow
 }
 const STORAGE_OFFLINE_QUEUE = "ticktrack_offline_task_queue";
 const STORAGE_CACHED_LISTS = "ticktrack_cached_lists";
-const STORAGE_CACHED_HABITS = "ticktrack_cached_habits";
 const STORAGE_CACHED_ASSIGNABLES = "ticktrack_cached_assignables";
 
 type AppContextValue = {
   token: string | null;
   user: User | null;
   tasks: Task[];
-  habits: Habit[];
-  catalog: CatalogHabit[];
   reminders: Reminder[];
   lists: TaskList[];
   assignableUsers: AssignableUser[];
@@ -101,8 +125,6 @@ type AppContextValue = {
   dismissReminder: (task: Task, reminderKey: string) => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
-  addHabit: (habit: CatalogHabit | { name: string; category: string }) => Promise<void>;
-  toggleHabit: (habit: Habit) => Promise<void>;
   addList: (payload: { name: string; emoji?: string; color?: string }) => Promise<TaskList>;
   deleteList: (listId: string) => Promise<void>;
   reorderLists: (orderedListIds: string[]) => Promise<void>;
@@ -465,8 +487,6 @@ export function AppProvider({ children }: PropsWithChildren) {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [habits, setHabits] = useState<Habit[]>([]);
-  const [catalog, setCatalog] = useState<CatalogHabit[]>([]);
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [lists, setLists] = useState<TaskList[]>([]);
   const [assignableUsers, setAssignableUsers] = useState<AssignableUser[]>([]);
@@ -480,6 +500,9 @@ export function AppProvider({ children }: PropsWithChildren) {
   // Guards against race conditions between background polls and user toggles
   const recentTogglesRef = useRef<Map<string, { completed: boolean; completedAt: string | null; time: number }>>(new Map());
   const isRefreshingRef = useRef<boolean>(false);
+  /** Server time of the last full task load; delta polls ask for changes after it. */
+  const lastSyncRef = useRef<string | null>(null);
+  const lastFullRefreshRef = useRef(0);
   const refreshQueuedRef = useRef<boolean>(false);
   const [deletePrompt, setDeletePrompt] = useState<{ title?: string; resolve: (c: DeleteRepeatChoice | null) => void } | null>(null);
   // Last known repeat rule per series. Occurrences only carry a recurrenceId, so when the series
@@ -542,7 +565,6 @@ export function AppProvider({ children }: PropsWithChildren) {
         return;
       }
 
-      console.log(`[TickTrack] Auto-syncing ${queue.length} offline task(s)...`);
       const remaining: OfflineTaskQueueItem[] = [];
       let anySynced = false;
 
@@ -551,7 +573,6 @@ export function AppProvider({ children }: PropsWithChildren) {
           const res = await postJson<any>(item.endpoint, migrateQueuedBody(item.body), activeToken);
           if (res) {
             anySynced = true;
-            console.log(`[TickTrack] Successfully synced offline task: ${item.tempId}`);
             if (!item.isRecurring) {
               const realTask = normalizeActivity(res);
               setTasks((current) => {
@@ -580,10 +601,7 @@ export function AppProvider({ children }: PropsWithChildren) {
 
           if (isNetworkError) {
             remaining.push(item);
-            console.log("[TickTrack] Still offline during task sync, keeping in queue");
             break;
-          } else {
-            console.warn(`[TickTrack] Error syncing task ${item.tempId}:`, errMsg);
           }
         }
       }
@@ -595,8 +613,8 @@ export function AppProvider({ children }: PropsWithChildren) {
       if (anySynced) {
         void refresh();
       }
-    } catch (e) {
-      console.warn("[TickTrack] Offline queue error:", e);
+    } catch {
+      // Left in the queue; retried on the next sync.
     } finally {
       isSyncingQueueRef.current = false;
     }
@@ -646,6 +664,8 @@ export function AppProvider({ children }: PropsWithChildren) {
       ]);
 
       setTodayAttendance(todayAttRes || null);
+      lastSyncRef.current = syncPoint(mineRes, assignedRes);
+      lastFullRefreshRef.current = Date.now();
 
       const deletedSet = new Set(
         savedDeletedIds
@@ -688,9 +708,6 @@ export function AppProvider({ children }: PropsWithChildren) {
         // Enrich occurrences with parent series recurrence details
         allActivities.forEach((item) => {
           const info = (item as any).recurrenceId ? seriesInfoRef.current.get((item as any).recurrenceId) : undefined;
-          if (__DEV__ && /test/i.test(item.title) ) {
-            console.log("[repeat-debug] refresh", { id: item.id, title: item.title, due: item.due_date, recurrenceId: (item as any).recurrenceId ?? null, recurringFetched: recurringRes !== null, seriesInList: (item as any).recurrenceId ? seriesById.has((item as any).recurrenceId) : null, info });
-          }
           if (info) {
             item.recurrence = info.recurrence;
             item.recurrenceRule = info.recurrenceRule;
@@ -781,27 +798,7 @@ export function AppProvider({ children }: PropsWithChildren) {
         void storage.setItem("ticktrack_completed_task_dates", JSON.stringify(completedDatesMap));
       }
 
-      if (nextAlerts !== null) {
-        const appAlerts = (Array.isArray(nextAlerts) ? nextAlerts : []).filter((item) => {
-          const t = (item.type || "").toUpperCase();
-          const entityType = String(item.metadata?.entityType || "").toUpperCase();
-          return (
-            t.startsWith("ACTIVITY_") ||
-            t.startsWith("TASK_") ||
-            entityType === "ACTIVITY" ||
-            entityType === "TASK"
-          );
-        });
-        // Read notifications expire 48h after creation.
-        const expiryCutoff = Date.now() - 48 * 60 * 60 * 1000;
-        setNotifications(
-          appAlerts.filter((n) => {
-            if (!n.isRead) return true;
-            const created = new Date(n.createdAt).getTime();
-            return Number.isNaN(created) || created >= expiryCutoff;
-          })
-        );
-      }
+      if (nextAlerts !== null) setNotifications(filterAppAlerts(nextAlerts));
 
       if (nextLists !== null) {
         let resolvedLists = nextLists;
@@ -849,6 +846,101 @@ export function AppProvider({ children }: PropsWithChildren) {
       }
     }
   }, [token, syncOfflineQueue]);
+
+  /**
+   * Light poll: only the tasks changed since the last sync, plus alerts. Falls back to a
+   * full refresh when there is no sync point yet, too much changed, or the API is older.
+   */
+  const deltaRefresh = useCallback(async () => {
+    if (!token) return;
+    const since = lastSyncRef.current;
+    if (!since || Date.now() - lastFullRefreshRef.current > FULL_REFRESH_EVERY_MS) {
+      void refresh();
+      return;
+    }
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
+    let needFull = false;
+    try {
+      void syncOfflineQueue();
+      const q = `updatedSince=${encodeURIComponent(since)}&limit=${DELTA_LIMIT}`;
+      const [mineRes, assignedRes, nextAlerts] = await Promise.all([
+        api<{ data?: any[]; meta?: { total?: number } }>(`/activities/mine?${q}`, {}, token).catch(() => null),
+        api<{ data?: any[]; meta?: { total?: number } }>(`/activities/assigned?${q}`, {}, token).catch(() => null),
+        api<AppNotification[]>("/user-alerts?limit=50&scope=app", {}, token).catch(() => null),
+      ]);
+      if (nextAlerts !== null) setNotifications(filterAppAlerts(nextAlerts));
+      if (!mineRes || !assignedRes) return; // offline: try again on the next tick
+      const nextSync = syncPoint(mineRes, assignedRes);
+      if (!nextSync || (mineRes.meta?.total ?? 0) > DELTA_LIMIT || (assignedRes.meta?.total ?? 0) > DELTA_LIMIT) {
+        needFull = true;
+        return;
+      }
+      lastSyncRef.current = nextSync;
+
+      const changed: Task[] = [...(mineRes.data ?? []), ...(assignedRes.data ?? [])].map(normalizeActivity);
+      if (!changed.length) return;
+
+      const deletedRaw = await storage.getItem<any>("ticktrack_deleted_task_ids", "");
+      let deletedSet = new Set<string>();
+      try {
+        deletedSet = new Set(deletedRaw ? (typeof deletedRaw === "string" ? JSON.parse(deletedRaw) : deletedRaw) : []);
+      } catch {}
+      const now = Date.now();
+
+      setTasks((current) => {
+        const map = new Map(current.map((t) => [t.id, t]));
+        for (const item of changed) {
+          const seriesId: string | undefined = (item as any).recurrenceId ?? undefined;
+          const info = seriesId ? seriesInfoRef.current.get(seriesId) : undefined;
+          if (info) {
+            item.recurrence = info.recurrence;
+            item.recurrenceRule = info.recurrenceRule;
+            item.repeatDays = info.repeatDays;
+          }
+          const hidden =
+            String(item.status || "").toUpperCase() === "CANCELLED" ||
+            deletedSet.has(item.id) ||
+            (seriesId ? deletedSet.has(`recurrence_${seriesId}`) : false);
+          if (hidden) {
+            map.delete(item.id);
+            continue;
+          }
+          const prev = map.get(item.id);
+          const toggle = recentTogglesRef.current.get(item.id);
+          if (toggle && now - toggle.time < 15000) {
+            item.completed = toggle.completed;
+            item.completedAt = toggle.completedAt;
+          } else if (item.completed) {
+            item.completedAt = item.completedAt || prev?.completedAt || (item.updatedAt ? String(item.updatedAt) : null);
+          }
+          // Keep fuller history loaded from the detail view.
+          if (prev?.actions && prev.actions.length > (item.actions?.length ?? 0)) {
+            const seen = new Set((item.actions ?? []).map((a) => a.id));
+            item.actions = [...(item.actions ?? []), ...prev.actions.filter((a) => !seen.has(a.id))];
+          }
+          // The series row anchored on this occurrence would show the task twice.
+          if (seriesId) {
+            const row = map.get(`recurrence_${seriesId}`);
+            if (row && row.due_date === item.due_date) map.delete(row.id);
+          }
+          map.set(item.id, item);
+        }
+        const all = Array.from(map.values()).sort((a, b) => getTaskTimestamp(b) - getTaskTimestamp(a));
+        cacheTasks(all);
+        void syncAllTaskNotifications(all);
+        return all;
+      });
+    } catch {
+      // Transient: the next tick (or a full refresh) catches up.
+    } finally {
+      isRefreshingRef.current = false;
+      if (refreshQueuedRef.current || needFull) {
+        refreshQueuedRef.current = false;
+        void refresh();
+      }
+    }
+  }, [token, refresh, syncOfflineQueue]);
 
   const deleteTask = async (taskId: string) => {
     if (taskId.startsWith("offline_")) {
@@ -900,7 +992,6 @@ export function AppProvider({ children }: PropsWithChildren) {
         await api(`/activities/${taskId}/cancel`, { method: "PATCH", body: JSON.stringify({}) }, token);
       }
     } catch (err) {
-      console.error("[deleteTask] cancel failed", { taskId, deleteAllRepeats, error: err instanceof Error ? err.message : err });
       Alert.alert("Could not delete", err instanceof Error ? err.message : "Please try again.");
       return;
     }
@@ -955,7 +1046,6 @@ export function AppProvider({ children }: PropsWithChildren) {
           return newToken;
         }
       } catch (e) {
-        console.warn("[TickTrack] Silent reauth failed:", e);
         // The server rejected the saved credentials (wrong password, deactivated or locked account).
         // Never retry them: every failed login counts toward the 5-attempt lockout. Drop them and
         // send the user to the sign-in screen instead.
@@ -990,14 +1080,12 @@ export function AppProvider({ children }: PropsWithChildren) {
         savedProfile,
         cachedTasksRaw,
         cachedListsRaw,
-        cachedHabitsRaw,
       ] = await Promise.all([
         storage.secureGet("ticktrack_token", null),
         storage.getItem("ticktrack_onboarded", false),
         storage.getItem<any>("ticktrack_user_profile", null),
         storage.getItem<any>(STORAGE_CACHED_TASKS, null),
         storage.getItem<any>(STORAGE_CACHED_LISTS, null),
-        storage.getItem<any>(STORAGE_CACHED_HABITS, null),
       ]);
       if (!active) return;
       setOnboarded(Boolean(seenOnboarding));
@@ -1020,14 +1108,6 @@ export function AppProvider({ children }: PropsWithChildren) {
           }
         } catch {}
       }
-      if (cachedHabitsRaw) {
-        try {
-          const parsed = typeof cachedHabitsRaw === "string" ? JSON.parse(cachedHabitsRaw) : cachedHabitsRaw;
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setHabits(parsed);
-          }
-        } catch {}
-      }
       if (savedToken) {
         setToken(String(savedToken));
         try {
@@ -1041,12 +1121,10 @@ export function AppProvider({ children }: PropsWithChildren) {
           if (mergedUser.email || mergedUser.id) {
             setUser(mergedUser as User);
           }
-        } catch (authErr: any) {
-          // Token may have expired on server; try silent re-authentication with saved credentials
-          const refreshedToken = await silentReauth();
-          if (!refreshedToken) {
-            console.warn("[TickTrack] Initial /auth/me check failed; staying logged in with offline profile:", authErr);
-          }
+        } catch {
+          // Token may have expired on server; try silent re-authentication with saved credentials.
+          // On failure, stay logged in with the offline profile.
+          await silentReauth();
         }
       }
       setLoading(false);
@@ -1066,8 +1144,8 @@ export function AppProvider({ children }: PropsWithChildren) {
       void (async () => {
         try {
           await silentReauth();
-        } catch (e) {
-          console.warn("[TickTrack] Background silent reauth failed:", e);
+        } catch {
+          // Retried on the next background check.
         } finally {
           reauthInFlight = false;
         }
@@ -1091,17 +1169,51 @@ export function AppProvider({ children }: PropsWithChildren) {
 
   // Register push notifications with backend when user is authenticated
   useEffect(() => {
-    if (!token) return;
+    if (!token) return undefined;
+    const upload = (pushToken: string) =>
+      api("/user-alerts/push-token", {
+        method: "PUT",
+        body: JSON.stringify({ pushToken }),
+      }, token).catch(() => {});
     void registerForPushNotificationsAsync().then((pushToken) => {
-      if (pushToken && token) {
-        api("/user-alerts/push-token", {
-          method: "PUT",
-          body: JSON.stringify({ pushToken }),
-        }, token).catch((e) => {
-          console.warn("Could not register push token with backend:", e);
-        });
-      }
+      if (pushToken) void upload(pushToken);
     });
+    // The device token can rotate (reinstall, OS refresh): re-register the new Expo token.
+    const sub = Notifications?.addPushTokenListener?.(() => {
+      void registerForPushNotificationsAsync().then((pushToken) => {
+        if (pushToken) void upload(pushToken);
+      });
+    });
+    return () => sub?.remove?.();
+  }, [token]);
+
+  // A task push that arrives while the app is open: refresh so the list and bell update at once.
+  const lastPushRefresh = useRef(0);
+  useEffect(() => {
+    if (!token || !Notifications?.addNotificationReceivedListener) return undefined;
+    const sub = Notifications.addNotificationReceivedListener((n: any) => {
+      const type = String(n?.request?.content?.data?.type ?? "");
+      if (!type.startsWith("ACTIVITY_") && !type.startsWith("TASK_")) return;
+      const now = Date.now();
+      if (now - lastPushRefresh.current < 3000) return;
+      lastPushRefresh.current = now;
+      void refresh();
+    });
+    return () => sub?.remove?.();
+  }, [token, refresh]);
+
+  // App launched by tapping a push: open that task once signed in.
+  const handledLaunchPush = useRef(false);
+  useEffect(() => {
+    if (!token || handledLaunchPush.current || !Notifications?.getLastNotificationResponseAsync) return;
+    handledLaunchPush.current = true;
+    void Notifications.getLastNotificationResponseAsync().then((response: any) => {
+      const taskId = response?.notification?.request?.content?.data?.taskId;
+      const isTaskPush = Boolean(response?.notification?.request?.content?.data?.notificationId);
+      if (taskId && isTaskPush && response?.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER) {
+        requestOpenTask(String(taskId));
+      }
+    }).catch(() => {});
   }, [token]);
 
   const signIn = async (email: string, password: string) => {
@@ -1143,7 +1255,7 @@ export function AppProvider({ children }: PropsWithChildren) {
     await storage.removeItem("ticktrack_login_time");
     // Cancel all pending notifications so they don't fire / re-duplicate on next sign-in
     await cancelAllTaskNotifications();
-    setToken(null); setUser(null); setTasks([]); setHabits([]); setReminders([]); setLists([]); setTodayAttendance(undefined);
+    setToken(null); setUser(null); setTasks([]); setReminders([]); setLists([]); setTodayAttendance(undefined);
   };
 
   const markOnboarded = async () => { await storage.setItem("ticktrack_onboarded", true); setOnboarded(true); };
@@ -1305,10 +1417,7 @@ export function AppProvider({ children }: PropsWithChildren) {
                   },
                   token
                 );
-              })().catch((err) => {
-                console.warn("create remark failed", err);
-                return null;
-              });
+              })().catch(() => null);
               if (withRemark) created = normalizeActivity(withRemark);
             }
             setTasks((current) => {
@@ -1329,8 +1438,8 @@ export function AppProvider({ children }: PropsWithChildren) {
           }
           void refresh();
         }
-      } catch (netErr: any) {
-        console.log("[TickTrack] Network unreachable, task saved offline:", netErr?.message);
+      } catch {
+        // Network unreachable: saved to the offline queue below.
       }
     }
 
@@ -1351,7 +1460,6 @@ export function AppProvider({ children }: PropsWithChildren) {
       existingQueue.push(queueItem);
       await storage.setItem(STORAGE_OFFLINE_QUEUE, JSON.stringify(existingQueue));
       setOfflineQueueCount(existingQueue.length);
-      console.log(`[TickTrack] Task saved offline. Total queued: ${existingQueue.length}`);
     }
     inFlightTempIdsRef.current.delete(tempId);
   };
@@ -1368,11 +1476,9 @@ export function AppProvider({ children }: PropsWithChildren) {
       const seriesId: string | null = isSeries
         ? task.id.replace("recurrence_", "")
         : ((task as any).recurrenceId ?? null);
-      if (__DEV__) console.log("[repeat-debug] editTask", { id: task.id, source: task.source, seriesId, isSeries, from: { recurrence: task.recurrence, repeatDays: task.repeatDays }, to: { recurrence: payload.recurrence, repeatDays: payload.repeatDays } });
 
       // The PATCH response is the saved series; remember its rule so a failed refresh can't revert it.
       const cacheSeries = (raw: any) => {
-        if (__DEV__) console.log("[repeat-debug] series PATCH response", { id: raw?.id, frequency: raw?.frequency, interval: raw?.interval, byWeekday: raw?.byWeekday, summary: raw?.summary });
         if (!raw?.id) return;
         const s = normalizeRecurringSeries(raw);
         seriesInfoRef.current.set(String(raw.id), { recurrence: s.recurrence ?? "repeat", recurrenceRule: s.recurrenceRule, repeatDays: s.repeatDays });
@@ -1914,10 +2020,7 @@ export function AppProvider({ children }: PropsWithChildren) {
           }),
         },
         token
-      ).catch((err) => {
-        console.warn("addRemark failed", err);
-        throw err;
-      });
+      );
       if (res) {
         const norm = normalizeActivity(res);
         setTasks((current) => current.map((item) => (item.id === task.id ? norm : item)));
@@ -1939,18 +2042,6 @@ export function AppProvider({ children }: PropsWithChildren) {
     const updated = await api<Task>(`/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ dismissed_reminders: nextDismissed }) }, token);
     setTasks((current) => current.map((item) => item.id === task.id ? updated : item));
     setReminders((current) => current.filter((item) => !(item.task_id === task.id && item.reminder_key === reminderKey)));
-  };
-
-  const addHabit = async (habit: CatalogHabit | { name: string; category: string }) => {
-    if (!token) return;
-    const created = await postJson<Habit>("/habits", { name: habit.name, category: habit.category }, token);
-    setHabits((current) => [...current, created]);
-  };
-
-  const toggleHabit = async (habit: Habit) => {
-    if (!token) return;
-    const updated = await postJson<Habit>(`/habits/${habit.id}/complete`, {}, token);
-    setHabits((current) => current.map((item) => item.id === habit.id ? updated : item));
   };
 
   const addList = async (payload: { name: string; emoji?: string; color?: string }) => {
@@ -2082,6 +2173,11 @@ export function AppProvider({ children }: PropsWithChildren) {
         void snoozeTaskNotification(taskId, target?.title);
       } else if (data && token) {
         void refresh();
+        // Server pushes (assigned / updated / remark…) carry the task id: open it.
+        if (taskId && data.notificationId) {
+          router.navigate("/(tabs)/tasks");
+          requestOpenTask(String(taskId));
+        }
       }
     });
     return () => {
@@ -2122,24 +2218,22 @@ export function AppProvider({ children }: PropsWithChildren) {
     };
   }, [token, refresh]);
 
-  // Live Auto-Sync: Active-window heartbeat poll every 25 seconds
+  // Live Auto-Sync: every 25 seconds while open, fetch only what changed (full reload every 5 min).
   useEffect(() => {
     if (!token) return;
     const timer = setInterval(() => {
       if (AppState.currentState === "active") {
-        void refresh();
+        void deltaRefresh();
       }
     }, 25000);
     return () => clearInterval(timer);
-  }, [token, refresh]);
+  }, [token, deltaRefresh]);
 
   const value = useMemo(
     () => ({
       token,
       user,
       tasks,
-      habits,
-      catalog,
       reminders,
       lists,
       assignableUsers,
@@ -2165,8 +2259,6 @@ export function AppProvider({ children }: PropsWithChildren) {
       dismissReminder,
       markNotificationRead,
       markAllNotificationsRead,
-      addHabit,
-      toggleHabit,
       addList,
       deleteList,
       reorderLists,
@@ -2182,8 +2274,6 @@ export function AppProvider({ children }: PropsWithChildren) {
       token,
       user,
       tasks,
-      habits,
-      catalog,
       reminders,
       lists,
       assignableUsers,

@@ -3,9 +3,7 @@ import { addDays, addMonths, format, isSameDay, startOfMonth, startOfWeek } from
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Keyboard,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +19,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import type { Task, VoiceNote } from "@/src/types";
 import { parseTaskDate } from "@/src/utils/date-utils";
 import { enforceLetterLimit, MAX_LETTERS } from "@/src/utils/word-limit";
+import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 import { VoiceNotePlayer, VoiceRecordButton } from "@/src/components/voice-note";
 
 type Props = {
@@ -91,27 +90,8 @@ export function PostponeActivityModal({ task, visible, onClose, onPostponed }: P
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const keyboardHeight = useKeyboardHeight();
   const scrollRef = useRef<ScrollView>(null);
-
-  useEffect(() => {
-    const showSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-      (e) => {
-        setKeyboardHeight(e.endCoordinates.height);
-      }
-    );
-    const hideSub = Keyboard.addListener(
-      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
-      () => {
-        setKeyboardHeight(0);
-      }
-    );
-    return () => {
-      showSub.remove();
-      hideSub.remove();
-    };
-  }, []);
 
   // When the window is resized for the keyboard, the backdrop's measured height already
   // excludes it; subtracting it again pushed the card off the top. Otherwise pad.
@@ -203,6 +183,7 @@ export function PostponeActivityModal({ task, visible, onClose, onPostponed }: P
       transparent
       animationType="fade"
       statusBarTranslucent
+      navigationBarTranslucent
       onRequestClose={() => {
         if (!saving) onClose();
       }}

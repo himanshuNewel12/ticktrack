@@ -1,12 +1,13 @@
 import { Injectable } from '@nestjs/common';
+import { passwordFingerprint } from './password-fingerprint';
 import { PrismaService } from '../prisma/prisma.service';
 
 export interface ActiveUserRecord {
   id: string;
   email: string;
   isActive: boolean;
-  failedAttempts: number;
-  updatedAt: Date;
+  /** Fingerprint of the current password hash (see passwordFingerprint in auth.service). */
+  passwordFingerprint: string;
   role: string;
   permissions: string[];
 }
@@ -37,8 +38,7 @@ export class ActiveUserService {
         id: true,
         email: true,
         isActive: true,
-        failedAttempts: true,
-        updatedAt: true,
+        password: true,
         role: {
           select: {
             name: true,
@@ -53,8 +53,8 @@ export class ActiveUserService {
           id: user.id,
           email: user.email,
           isActive: user.isActive,
-          failedAttempts: user.failedAttempts,
-          updatedAt: user.updatedAt,
+          // Only a fingerprint is cached, never the hash itself.
+          passwordFingerprint: passwordFingerprint(user.password),
           role: user.role?.name ?? '',
           permissions: (user.role?.permissions ?? []).map((rp) => rp.permission.name),
         }

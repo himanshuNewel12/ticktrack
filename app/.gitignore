@@ -45,3 +45,5 @@ app-example
 *.apk
 *.aab
 *.ipa
+
+working apk/

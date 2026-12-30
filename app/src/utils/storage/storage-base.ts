@@ -9,9 +9,8 @@ export type StorageItemValue = string | number | boolean | null;
 export type AssertNoExtras<T extends never> = T;
 
 export abstract class StorageBase {
-  protected warn(op: string, key: StorageItemKey, e: unknown) {
-    console.warn(`[storage] ${op}(${key}) failed`, e);
-  }
+  // Storage failures are silent by design (callers get the fallback value).
+  protected warn(_op: string, _key: StorageItemKey, _e: unknown) {}
 
   // raw is whatever AsyncStorage / SecureStore returned: a JSON-encoded string
   // (because setItem always JSON.stringifies) or null if the key was missing.

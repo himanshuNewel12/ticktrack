@@ -130,7 +130,12 @@ export class UsersService {
 
   // Active users assignable to tasks — workforce roles (PM/TL/USER/HR).
   // Only minimal identifying fields; no PII beyond name.
-  findAssignableUsers() {
+  /**
+   * Active users that can be picked as assignees. Role names are only returned to ADMIN
+   * and HR (finding N-08), so ordinary users cannot list who the administrators are.
+   */
+  findAssignableUsers(actorRole?: string) {
+    const includeRole = actorRole === 'ADMIN' || actorRole === 'HR';
     return this.prisma.user.findMany({
       where: {
         isActive: true,
@@ -142,7 +147,7 @@ export class UsersService {
         firstName: true,
         lastName: true,
         email: true,
-        role: { select: { name: true } },
+        ...(includeRole ? { role: { select: { name: true } } } : {}),
       },
       orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
     });

@@ -51,10 +51,8 @@ WHERE  "requestBody" IS NOT NULL
 
 COMMIT;
 
--- 5. Invalidate every stored refresh token (they were stored verbatim). This signs out
---    ALL sessions, web (backend) and mobile, because the table is shared. Uncomment when
---    the force-password-reset below is scheduled.
--- DELETE FROM "RefreshToken";
+-- 5. Refresh tokens: run f04-step2-revoke-refresh-tokens.sql once the password reset is
+--    scheduled (finding N-03). It is a separate file because it signs out every session.
 
 -- 6. Not done here, needs an operational decision:
 --    * Force a password reset for every user who logged in through application-api

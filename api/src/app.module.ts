@@ -19,6 +19,7 @@ import { FilesModule } from './files/files.module';
 import { AppCrashLogsModule } from './app-crash-logs/app-crash-logs.module';
 import { HealthController } from './health.controller';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
+import { throttlerIdentity } from './common/rate-limit-identity';
 
 /**
  * Mobile application API. Uses the same PostgreSQL database / tables as the main backend.
@@ -26,7 +27,11 @@ import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
  */
 @Module({
   imports: [
-    ThrottlerModule.forRoot([{ ttl: 60000, limit: 100 }]),
+    // Signed-in traffic is counted per user, anonymous traffic per address (finding R-01).
+    ThrottlerModule.forRoot({
+      throttlers: [{ ttl: 60000, limit: 100 }],
+      getTracker: (req) => throttlerIdentity(req),
+    }),
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [`.env.${process.env.NODE_ENV || 'development'}`, '.env'],

@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useApp } from "@/src/app-context";
 import { makeStyles, useTheme } from "@/src/theme";
 import type { LocalAttachment, Task, TaskAttachment, TaskList, VoiceNote } from "@/src/types";
+import { peopleInitials, toShortInitials } from "@/src/utils/initials";
 import { parseTaskDate } from "@/src/utils/date-utils";
 import { enforceLetterLimit, MAX_LETTERS } from "@/src/utils/word-limit";
 import { extractSubtasksAndNotes } from "@/src/utils/subtask-utils";
@@ -249,18 +250,12 @@ export function TaskDetailModal({
     }
   };
 
-  const toShortInitials = (name?: string | null): string => {
-    if (!name) return "";
-    const clean = name.trim();
-    if (!clean) return "";
-    // If it's an email address, extract initials from the prefix before @
-    const target = clean.includes("@") ? clean.split("@")[0].replace(/[._-]/g, " ") : clean;
-    const parts = target.split(/\s+/).filter(Boolean);
-    if (parts.length === 1) {
-      return parts[0].slice(0, 2).toUpperCase();
-    }
-    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-  };
+  const escalatorNames = peopleInitials(task.escalators);
+  const informerNames = peopleInitials(task.informers);
+  // Only one-off activities can have these roles, so "None" is only meaningful there.
+  const showRoles =
+    Boolean(escalatorNames || informerNames) ||
+    (task.source === "activity" && !task.recurrenceId && (!task.recurrence || task.recurrence === "none"));
 
   const getAssigneeInitials = (): string => {
     if (task.assignees && task.assignees.length > 0) {
@@ -425,6 +420,7 @@ export function TaskDetailModal({
         transparent
         animationType="slide"
         statusBarTranslucent
+        navigationBarTranslucent
         onRequestClose={onClose}
       >
         <View style={styles.backdrop} onLayout={(e) => setBackdropHeight(e.nativeEvent.layout.height)}>
@@ -495,57 +491,73 @@ export function TaskDetailModal({
                 keyboardShouldPersistTaps="handled"
               >
 
-              {/* Task Meta (Single compact row: Due Date · Assignee) - Just above description */}
-              <View style={styles.metaCard}>
-                <Pressable
-                  onPress={() => {
-                    if (!task.completed) {
-                      if (onPostpone) {
-                        onPostpone(task);
-                        onClose();
-                      } else {
-                        setInternalPostponeModal(true);
+              {/* Task Meta: one card, two aligned columns (Due Date | Assignee, Escalator | Informer) */}
+              <View style={styles.metaGrid}>
+                <View style={styles.metaRow}>
+                  <Pressable
+                    onPress={() => {
+                      if (!task.completed) {
+                        if (onPostpone) {
+                          onPostpone(task);
+                          onClose();
+                        } else {
+                          setInternalPostponeModal(true);
+                        }
                       }
-                    }
-                  }}
-                  disabled={task.completed}
-                  style={({ pressed }) => [
-                    styles.metaItem,
-                    styles.metaDatePressable,
-                    pressed && !task.completed && { opacity: 0.7 },
-                  ]}
-                  hitSlop={8}
-                  testID="task-detail-date-btn"
-                  accessibilityLabel="Postpone Due Date"
-                >
-                  <Ionicons name="calendar-outline" size={14} color={colors.brandPrimary} />
-                  <Text style={styles.metaDateText}>{formatDueDateOnly()}</Text>
-                  {!task.completed ? (
-                    <Ionicons name="chevron-down" size={11} color={colors.muted} style={{ marginLeft: 1 }} />
-                  ) : null}
-                </Pressable>
+                    }}
+                    disabled={task.completed}
+                    style={({ pressed }) => [
+                      styles.metaItem,
+                      styles.metaCol,
+                      pressed && !task.completed && { opacity: 0.7 },
+                    ]}
+                    hitSlop={8}
+                    testID="task-detail-date-btn"
+                    accessibilityLabel="Postpone Due Date"
+                  >
+                    <Ionicons name="calendar-outline" size={15} color={colors.brandPrimary} />
+                    <Text style={styles.metaDateText} numberOfLines={1}>{formatDueDateOnly()}</Text>
+                    {!task.completed ? (
+                      <Ionicons name="chevron-down" size={11} color={colors.muted} style={{ marginLeft: 1 }} />
+                    ) : null}
+                  </Pressable>
 
-                <Text style={styles.metaDot}>·</Text>
-
-                <View style={[styles.metaItem, { flex: 1 }]}>
-                  <Ionicons
-                    name={task.assignees && task.assignees.length > 1 ? "people-outline" : "person-outline"}
-                    size={14}
-                    color={colors.info}
-                  />
-                  <Text style={styles.metaAssignText} numberOfLines={1}>
-                    {isSelfAssigned && !task.assignedByName ? (
-                      <Text style={styles.metaHighlight}>Self Assigned</Text>
-                    ) : (
-                      <>
-                        <Text style={styles.metaHighlight}>{getAssigneeInitials() || assigneeName}</Text>
-                        <Text style={styles.metaSubtle}>
-                          {" "}(by {toShortInitials(task.assignedByName || creatorName) || task.assignedByName || creatorName})
-                        </Text>
-                      </>
-                    )}
-                  </Text>
+                  <View style={[styles.metaItem, styles.metaCol]}>
+                    <Ionicons
+                      name={task.assignees && task.assignees.length > 1 ? "people-outline" : "person-outline"}
+                      size={15}
+                      color={colors.brandPrimary}
+                    />
+                    <Text style={styles.metaAssignText} numberOfLines={1}>
+                      {isSelfAssigned && !task.assignedByName ? (
+                        <Text style={styles.metaHighlight}>Self Assigned</Text>
+                      ) : (
+                        <>
+                          <Text style={styles.metaHighlight}>{getAssigneeInitials() || assigneeName}</Text>
+                          <Text style={styles.metaSubtle}>
+                            {" "}(by {toShortInitials(task.assignedByName || creatorName) || task.assignedByName || creatorName})
+                          </Text>
+                        </>
+                      )}
+                    </Text>
+                  </View>
                 </View>
+
+                {showRoles ? (
+                  <View style={[styles.metaRow, styles.metaRowDivider]} testID="task-detail-roles">
+                    {([
+                      ["Escalator", "arrow-up-circle-outline", escalatorNames],
+                      ["Informer", "eye-outline", informerNames],
+                    ] as const).map(([label, icon, names]) => (
+                      <View key={label} style={[styles.metaItem, styles.metaCol]}>
+                        <Ionicons name={icon} size={15} color={names ? colors.brandPrimary : colors.muted} />
+                        <Text style={styles.metaAssignText} numberOfLines={1}>
+                          {label}: {names ? <Text style={styles.metaHighlight}>{names}</Text> : "None"}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
               </View>
 
               {/* Recurrence Rule Banner */}
@@ -817,6 +829,7 @@ export function TaskDetailModal({
         transparent
         animationType="slide"
         statusBarTranslucent
+        navigationBarTranslucent
         onRequestClose={() => setShowHistoryModal(false)}
       >
         <View style={styles.backdrop}>
@@ -1320,15 +1333,24 @@ const useStyles = makeStyles((colors) => ({
     alignItems: "center",
     gap: 6,
   },
-  metaDatePressable: {
-    paddingVertical: 2,
-    paddingHorizontal: 4,
-    borderRadius: 6,
+  metaGrid: {
+    backgroundColor: colors.surfaceSecondary,
+    borderRadius: 12,
+    paddingHorizontal: 12,
   },
-  metaDot: {
-    color: colors.muted,
-    fontSize: 14,
-    fontWeight: "700",
+  metaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  metaRowDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.borderStrong,
+  },
+  metaCol: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 42,
   },
   metaDateText: {
     fontSize: 13,

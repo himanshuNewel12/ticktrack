@@ -193,7 +193,7 @@ export function FilterConditionsModal({
   ];
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <View style={[styles.overlay, { paddingBottom: keyboardHeight }]}>
         <Pressable style={styles.backdrop} onPress={onClose} />
         <View style={[styles.modalCard, { maxHeight: maxModalHeight, paddingBottom: keyboardHeight ? 12 : Math.max(insets.bottom, 20) }]}>

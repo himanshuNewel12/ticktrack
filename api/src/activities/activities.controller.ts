@@ -40,14 +40,15 @@ export class ActivitiesController {
   @ApiOperation({ summary: 'Upload a voice note; send the returned file name as a remark / description audio field' })
   @ApiConsumes('multipart/form-data')
   @UseInterceptors(FileInterceptor('file', { limits: VOICE_UPLOAD_LIMITS }))
-  uploadVoice(@UploadedFile() file: Express.Multer.File) {
-    return this.voice.save(file);
+  uploadVoice(@UploadedFile() file: Express.Multer.File, @CurrentUser() actor: any) {
+    return this.voice.save(file, actor.userId);
   }
 
   @Get('voice/:file')
   @Permissions(Permission.ACTIVITY_VIEW)
-  @ApiOperation({ summary: 'Stream a voice note (supports range requests for seeking)' })
-  streamVoice(@Param('file') file: string, @Res() res: Response) {
+  @ApiOperation({ summary: 'Stream a voice note you uploaded or that belongs to an activity you can see' })
+  async streamVoice(@Param('file') file: string, @CurrentUser() actor: any, @Res() res: Response) {
+    await this.voice.assertCanStream(file, actor);
     const { fullPath, mime } = this.voice.resolve(file);
     res.setHeader('Content-Type', mime);
     res.setHeader('X-Content-Type-Options', 'nosniff');

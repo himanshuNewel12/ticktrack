@@ -3,10 +3,13 @@ import { requireOptionalNativeModule } from "expo";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Animated, Easing, Linking, Modal, PanResponder, Pressable, StyleProp, StyleSheet, Text, View, ViewStyle } from "react-native";
 
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
 import { voiceNoteUrl } from "@/src/api";
 import { useApp } from "@/src/app-context";
 import { useTheme } from "@/src/theme";
 import type { VoiceNote } from "@/src/types";
+import { useKeyboardHeight } from "@/src/utils/use-keyboard-height";
 
 export const MAX_VOICE_SECONDS = 120;
 const MIN_VOICE_SECONDS = 1;
@@ -159,6 +162,8 @@ function VoiceRecordButtonUnavailable({ size = 18, style, testID }: RecordButton
 function VoiceRecordButtonInner({ onRecorded, size = 18, style, testID }: RecordButtonProps) {
   const { useAudioRecorder, useAudioRecorderState, RecordingPresets, requestRecordingPermissionsAsync, setAudioModeAsync } = audio!;
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardHeight();
 
   // Speech-grade settings (mono AAC): a minute of speech stays well under the 5 MB upload cap.
   const recorder = useAudioRecorder({ ...RecordingPresets.HIGH_QUALITY, sampleRate: 22050, numberOfChannels: 1, bitRate: 48000 });
@@ -354,12 +359,13 @@ function VoiceRecordButtonInner({ onRecorded, size = 18, style, testID }: Record
   const chevronShift = bob.interpolate({ inputRange: [0, 1], outputRange: [0, -5] });
   const MIC = 64;
   const MIC_RIGHT = 14;
-  const BAR_BOTTOM = 26;
+  // The overlay spans the whole screen, so stay above the navigation bar or an open keyboard.
+  const BAR_BOTTOM = 26 + (keyboardHeight || insets.bottom);
   const BAR_H = 56;
   const micBottom = BAR_BOTTOM + BAR_H / 2 - MIC / 2;
   return (
     <View style={[{ width: box, height: box, alignItems: "center", justifyContent: "center" }, style]}>
-      <Modal transparent visible={overlay} animationType="none" statusBarTranslucent onRequestClose={() => void discard()}>
+      <Modal transparent visible={overlay} animationType="none" statusBarTranslucent navigationBarTranslucent onRequestClose={() => void discard()}>
         <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
           <Animated.View
             pointerEvents="none"

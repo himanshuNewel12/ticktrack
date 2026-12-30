@@ -7,10 +7,11 @@ import * as ImagePicker from "expo-image-picker";
 
 import { useApp } from "@/src/app-context";
 import { ConfirmSignOutModal } from "@/src/components/confirm-sign-out-modal";
-// import { ClockWidget } from "@/src/components/clock-widget"; // clock-in disabled
+import { ClockWidget } from "@/src/components/clock-widget";
 import { useBiometrics } from "@/src/components/biometric-auth-guard";
 import { storage } from "@/src/utils/storage";
 import { markExternalActivity } from "@/src/utils/crash-reporter";
+import { notifyDigestPreferenceChanged } from "@/src/features/digest/daily-digest";
 import { updateSoundPreferences } from "@/src/utils/sound";
 import { makeStyles, useTheme, ACCENT_COLORS, setAppTheme, getAppThemeConfig } from "@/src/theme";
 
@@ -129,6 +130,7 @@ export default function SettingsScreen() {
   const updateDailyDigest = (val: boolean) => {
     setDailyDigest(val);
     savePrefs({ dailyDigest: val });
+    notifyDigestPreferenceChanged(val);
   };
 
   const handleSaveProfile = () => {
@@ -203,11 +205,10 @@ export default function SettingsScreen() {
           <Ionicons name="chevron-forward" size={20} color={colors.muted} />
         </Pressable>
 
-        {/* Attendance & Clock In / Out Card — disabled for now
+        {/* Attendance & Clock In / Out Card */}
         <View style={{ marginBottom: 14 }}>
           <ClockWidget variant="card" />
         </View>
-        */}
 
         {/* Security / Biometric Lock Card */}
         {isBiometricSupported ? (
@@ -261,10 +262,8 @@ export default function SettingsScreen() {
 
         {/* Tools card */}
         <View style={styles.card}>
-          {/* Timesheet filling — disabled for now
           <SettingRow testID="row-timesheet" icon="time-outline" iconBg={colors.brandPrimary} label="Fill today's timesheet" onPress={() => router.push("/timesheet")} styles={styles} colors={colors} />
-          */}
-          <SettingRow testID="row-focus" icon="timer" iconBg={colors.info} label="Focus timer" onPress={() => router.push("/(tabs)/focus")} styles={styles} colors={colors} last />
+          <SettingRow testID="row-insights" icon="bar-chart-outline" iconBg={colors.success} label="Your week" onPress={() => router.push("/insights")} styles={styles} colors={colors} last />
         </View>
 
         {/* Sign Out */}
@@ -277,7 +276,7 @@ export default function SettingsScreen() {
       </ScrollView>
 
       {/* Edit Profile Modal */}
-      <Modal visible={editProfileModal} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setEditProfileModal(false)}>
+      <Modal visible={editProfileModal} animationType="slide" transparent statusBarTranslucent navigationBarTranslucent onRequestClose={() => setEditProfileModal(false)}>
         <Pressable onPress={() => setEditProfileModal(false)} style={styles.modalBackdrop}>
           <Pressable onPress={() => { /* trap */ }} style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom + 24, 24) }]}>
             <View style={styles.modalHeaderIcon}><Ionicons name="person-outline" size={24} color={colors.brandPrimary} /></View>
@@ -388,7 +387,7 @@ export default function SettingsScreen() {
       </Modal>
 
       {/* Appearance & Theme Modal */}
-      <Modal visible={appearanceModal} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setAppearanceModal(false)}>
+      <Modal visible={appearanceModal} animationType="slide" transparent statusBarTranslucent navigationBarTranslucent onRequestClose={() => setAppearanceModal(false)}>
         <Pressable onPress={() => setAppearanceModal(false)} style={styles.modalBackdrop}>
           <Pressable onPress={() => { /* trap */ }} style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom + 24, 24) }]}>
             <View style={styles.modalHeaderIcon}><Ionicons name="color-palette-outline" size={24} color={colors.brandPrimary} /></View>
@@ -445,7 +444,7 @@ export default function SettingsScreen() {
       </Modal>
 
       {/* Sounds & Notifications Modal */}
-      <Modal visible={soundsModal} animationType="slide" transparent statusBarTranslucent onRequestClose={() => setSoundsModal(false)}>
+      <Modal visible={soundsModal} animationType="slide" transparent statusBarTranslucent navigationBarTranslucent onRequestClose={() => setSoundsModal(false)}>
         <Pressable onPress={() => setSoundsModal(false)} style={styles.modalBackdrop}>
           <Pressable onPress={() => { /* trap */ }} style={[styles.modalCard, { paddingBottom: Math.max(insets.bottom + 24, 24) }]}>
             <View style={styles.modalHeaderIcon}><Ionicons name="musical-notes-outline" size={24} color={colors.brandPrimary} /></View>
@@ -480,7 +479,7 @@ export default function SettingsScreen() {
               <View style={styles.switchRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.switchLabel}>Daily Morning Summary</Text>
-                  <Text style={styles.switchSub}>Daily 9:00 AM overview of today&apos;s plan</Text>
+                  <Text style={styles.switchSub}>9:00 AM: what&apos;s due, overdue and escalated</Text>
                 </View>
                 <Switch value={dailyDigest} onValueChange={updateDailyDigest} trackColor={{ false: colors.border, true: colors.brandPrimary }} />
               </View>
